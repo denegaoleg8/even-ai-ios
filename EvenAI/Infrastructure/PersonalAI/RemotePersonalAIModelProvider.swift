@@ -34,8 +34,16 @@ struct RemotePersonalAIModelProvider: PersonalAIModelProviding {
     }
 
     func generate(_ request: PersonalAIGenerationRequest) async throws -> PersonalAIGenerationResult {
+        // Diagnostic-only fields (all content-free): `credentialPresent`
+        // and `failureStage` are the ones that distinguish "the dev
+        // app→proxy credential never reached the process" (pre-request)
+        // from "the credential exists, HTTP was attempted, and the proxy
+        // rejected it" (see `PERSONAL_AI_REMOTE_TRANSPORT` for the HTTP
+        // status). `endpointConfigured` is structurally always `yes` here
+        // — `PersonalAIProviderComposition` only builds this tier when a
+        // transport is wired — but logged for completeness.
         guard let token = await auth.currentToken() else {
-            Self.log(providerID: providerID, outcome: "failed category=unavailable")
+            Self.log(providerID: providerID, outcome: "failed failureStage=credentialCheck credentialPresent=no endpointConfigured=yes category=unavailable reason=missingCredential")
             throw PersonalAIProviderOutcome.unavailable(reason: "no remote credential configured")
         }
 
@@ -45,20 +53,20 @@ struct RemotePersonalAIModelProvider: PersonalAIModelProviding {
             let response = try await Self.withTimeout(timeout) {
                 try await transport.generate(remoteRequest, authorization: token)
             }
-            Self.log(providerID: providerID, outcome: "success")
+            Self.log(providerID: providerID, outcome: "success failureStage=none credentialPresent=yes endpointConfigured=yes")
             return PersonalAIGenerationResult(
                 text: response.text,
                 provider: .cloud,
                 usedPersonalization: request.personalContext.hasPersonalization
             )
         } catch is CancellationError {
-            Self.log(providerID: providerID, outcome: "cancelled")
+            Self.log(providerID: providerID, outcome: "cancelled failureStage=transport credentialPresent=yes endpointConfigured=yes")
             throw CancellationError()
         } catch let outcome as PersonalAIProviderOutcome {
-            Self.log(providerID: providerID, outcome: "failed category=\(Self.category(outcome))")
+            Self.log(providerID: providerID, outcome: "failed failureStage=transport credentialPresent=yes endpointConfigured=yes category=\(Self.category(outcome))")
             throw outcome
         } catch {
-            Self.log(providerID: providerID, outcome: "failed category=transientFailure underlyingErrorType=\(type(of: error))")
+            Self.log(providerID: providerID, outcome: "failed failureStage=transport credentialPresent=yes endpointConfigured=yes category=transientFailure underlyingErrorType=\(type(of: error))")
             throw PersonalAIProviderOutcome.transientFailure(reason: "remote transport failed")
         }
     }

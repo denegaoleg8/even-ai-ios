@@ -329,4 +329,168 @@ struct RemotePersonalAIProviderTests {
         let replyA = svcA.messages.last { $0.role == .assistant }?.text ?? ""
         #expect(replyA.contains("Олег") == false)
     }
+
+    // MARK: - remote diagnostic (content-free) — distinguishes "credential
+    // never reached the process" from "credential exists, HTTP rejected it"
+
+    private var diagProxyURL: URL { URL(string: "https://proxy.example.invalid/personal-ai/generate")! }
+
+    @Test("diagnostic: missing credential logs credentialPresent=no failureStage=credentialCheck and never calls the transport")
+    func diagMissingCredential() async throws {
+        let http = FakeOpenAIProxyHTTPClient(status: 200)
+        let provider = RemotePersonalAIModelProvider(
+            providerID: "openai",
+            auth: FakePersonalAIRemoteAuth(token: nil),
+            transport: OpenAIResponsesTransport(proxyURL: diagProxyURL, httpClient: http)
+        )
+        let captured = await StdoutCapture.capture { _ = try? await provider.generate(request()) }
+        #expect(captured.contains("PERSONAL_AI_REMOTE_PROVIDER"))
+        #expect(captured.contains("credentialPresent=no"))
+        #expect(captured.contains("failureStage=credentialCheck"))
+        #expect(captured.contains("category=unavailable"))
+        #expect(captured.contains("PERSONAL_AI_REMOTE_TRANSPORT") == false)
+        #expect(await http.requests.isEmpty)
+    }
+
+    @Test("diagnostic: a configured credential logs only credentialPresent=yes — never the token value or a Bearer header")
+    func diagConfiguredCredentialNeverLogsValue() async throws {
+        let token = "sk-FAKE-QuokkaMarmoset-DoNotLog-0000"
+        let http = FakeOpenAIProxyHTTPClient(
+            status: 200,
+            body: Data(#"{"output":[{"type":"message","content":[{"type":"output_text","text":"ok"}]}]}"#.utf8)
+        )
+        let provider = RemotePersonalAIModelProvider(
+            providerID: "openai",
+            auth: FakePersonalAIRemoteAuth(token: token),
+            transport: OpenAIResponsesTransport(proxyURL: diagProxyURL, httpClient: http)
+        )
+        let captured = await StdoutCapture.capture { _ = try? await provider.generate(request()) }
+        #expect(captured.contains("credentialPresent=yes"))
+        #expect(captured.contains(token) == false)
+        #expect(captured.contains("Bearer") == false)
+    }
+
+    @Test("diagnostic: HTTP 401 -> PERSONAL_AI_REMOTE_TRANSPORT reports stage=httpResponse httpStatus=401 safeReason=http401; provider reports failureStage=transport")
+    func diagHTTP401() async throws {
+        let http = FakeOpenAIProxyHTTPClient(status: 401)
+        let provider = RemotePersonalAIModelProvider(
+            providerID: "openai",
+            auth: FakePersonalAIRemoteAuth(),
+            transport: OpenAIResponsesTransport(proxyURL: diagProxyURL, httpClient: http)
+        )
+        let captured = await StdoutCapture.capture { _ = try? await provider.generate(request()) }
+        #expect(captured.contains("PERSONAL_AI_REMOTE_TRANSPORT"))
+        #expect(captured.contains("stage=httpResponse"))
+        #expect(captured.contains("httpStatus=401"))
+        #expect(captured.contains("safeReason=http401"))
+        #expect(captured.contains("requestStarted=yes"))
+        #expect(captured.contains("credentialPresent=yes"))
+        #expect(captured.contains("failureStage=transport"))
+        #expect(captured.contains("category=unavailable"))
+    }
+
+    @Test("diagnostic: a network URLError -> transport reports stage=network safeReason=networkError with a urlErrorCode integer; provider maps to transientFailure")
+    func diagNetworkError() async throws {
+        let http = FakeOpenAIProxyHTTPClient(error: URLError(.notConnectedToInternet))
+        let provider = RemotePersonalAIModelProvider(
+            providerID: "openai",
+            auth: FakePersonalAIRemoteAuth(),
+            transport: OpenAIResponsesTransport(proxyURL: diagProxyURL, httpClient: http)
+        )
+        let captured = await StdoutCapture.capture { _ = try? await provider.generate(request()) }
+        #expect(captured.contains("PERSONAL_AI_REMOTE_TRANSPORT"))
+        #expect(captured.contains("stage=network"))
+        #expect(captured.contains("safeReason=networkError"))
+        #expect(captured.range(of: #"urlErrorCode=-?\d+"#, options: .regularExpression) != nil)
+        #expect(captured.contains("category=transientFailure"))
+    }
+
+    @Test("diagnostic: decode failure -> transport reports stage=decode safeReason=decodeFailure")
+    func diagDecodeFailure() async throws {
+        let http = FakeOpenAIProxyHTTPClient(status: 200, body: Data("not json at all {{{".utf8))
+        let provider = RemotePersonalAIModelProvider(
+            providerID: "openai",
+            auth: FakePersonalAIRemoteAuth(),
+            transport: OpenAIResponsesTransport(proxyURL: diagProxyURL, httpClient: http)
+        )
+        let captured = await StdoutCapture.capture { _ = try? await provider.generate(request()) }
+        #expect(captured.contains("stage=decode"))
+        #expect(captured.contains("safeReason=decodeFailure"))
+        #expect(captured.contains("httpStatus=200"))
+    }
+
+    @Test("diagnostic: across a full failing run, no diagnostic line contains the supplied fake secret")
+    func diagNoSecretInOutput() async throws {
+        let secret = "sk-FAKE-ZebraOcelotFlamingo-NeverLogged"
+        let http = FakeOpenAIProxyHTTPClient(status: 403)
+        let provider = RemotePersonalAIModelProvider(
+            providerID: "openai",
+            auth: FakePersonalAIRemoteAuth(token: secret),
+            transport: OpenAIResponsesTransport(proxyURL: diagProxyURL, httpClient: http)
+        )
+        let captured = await StdoutCapture.capture { _ = try? await provider.generate(request()) }
+        #expect(captured.contains(secret) == false)
+        #expect(captured.contains("safeReason=http403"))
+    }
+
+    @Test("diagnostic: no user message or memory/context text appears in the diagnostic output")
+    func diagNoUserOrMemoryContent() async throws {
+        let distinctiveUser = "ZebraQuokkaMarmoset what is my private question"
+        let distinctiveContext = "PlatypusOcelot the user's name is Oleg and they live in Kyiv"
+        let context = PersonalAIContext(
+            activeRules: [], relevantMemories: [], relevantProjects: [], relevantPeople: [],
+            historicalExcerpts: [], styleInstructions: "",
+            systemPromptText: distinctiveContext, memoryDisabled: false, buildTrace: []
+        )
+        let http = FakeOpenAIProxyHTTPClient(status: 401)
+        let provider = RemotePersonalAIModelProvider(
+            providerID: "openai",
+            auth: FakePersonalAIRemoteAuth(),
+            transport: OpenAIResponsesTransport(proxyURL: diagProxyURL, httpClient: http)
+        )
+        let captured = await StdoutCapture.capture {
+            _ = try? await provider.generate(request(context, userMessage: distinctiveUser))
+        }
+        #expect(captured.contains(distinctiveUser) == false)
+        #expect(captured.contains(distinctiveContext) == false)
+        #expect(captured.contains("Oleg") == false)
+        #expect(captured.contains("Kyiv") == false)
+    }
+
+    @Test("diagnostic: behavior unchanged — a 401 still maps to .unavailable and the router still falls through to heuristic")
+    func diagBehaviorUnchangedOn401() async throws {
+        let apple = FakePersonalAIModelProvider(error: FakePersonalAIError(message: "apple down"))
+        let remote = RemotePersonalAIModelProvider(
+            providerID: "openai",
+            auth: FakePersonalAIRemoteAuth(),
+            transport: OpenAIResponsesTransport(proxyURL: diagProxyURL, httpClient: FakeOpenAIProxyHTTPClient(status: 401))
+        )
+        let heuristic = FakePersonalAIModelProvider(reply: "heuristic answer", provider: .heuristic)
+        let router = FallbackPersonalAIModelProvider(tiers: [
+            .init(.onDeviceFoundationModel, apple),
+            .init(.remoteCapableProvider, remote),
+            .init(.heuristic, heuristic)
+        ])
+        let result = try await router.generate(request())
+        #expect(result.provider == .heuristic)
+        #expect(result.text == "heuristic answer")
+    }
+
+    @Test("diagnostic: behavior unchanged — a missing credential still maps to .unavailable and the router still falls through")
+    func diagBehaviorUnchangedOnMissingCredential() async throws {
+        let apple = FakePersonalAIModelProvider(error: FakePersonalAIError(message: "apple down"))
+        let remote = RemotePersonalAIModelProvider(
+            providerID: "openai",
+            auth: FakePersonalAIRemoteAuth(token: nil),
+            transport: OpenAIResponsesTransport(proxyURL: diagProxyURL, httpClient: FakeOpenAIProxyHTTPClient(status: 200))
+        )
+        let heuristic = FakePersonalAIModelProvider(reply: "heuristic answer", provider: .heuristic)
+        let router = FallbackPersonalAIModelProvider(tiers: [
+            .init(.onDeviceFoundationModel, apple),
+            .init(.remoteCapableProvider, remote),
+            .init(.heuristic, heuristic)
+        ])
+        let result = try await router.generate(request())
+        #expect(result.provider == .heuristic)
+    }
 }

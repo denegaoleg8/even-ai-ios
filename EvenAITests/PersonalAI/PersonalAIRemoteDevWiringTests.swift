@@ -295,15 +295,19 @@ struct PersonalAIRemoteDevWiringTests {
 
     // MARK: 11 — default (no flag) composition matches today's shipping shape
 
-    @Test("the composition PersonalAIContainer.make actually calls, with the flag's real (test-process) value, matches today's shipping shape")
-    func defaultCompositionMatchesShippingShapeInThisTestProcess() {
-        // This test process never passes -EvenAIDevRemotePersonalAI, so
-        // PersonalAIRemoteDevFlag.isEnabled reflects the same "off by
-        // default" state a Release build hardcodes unconditionally.
-        #expect(PersonalAIRemoteDevFlag.isEnabled == false)
+    @Test("composition with the flag OFF and the real PersonalAIRemoteDevFlag.auth/.transport objects yields today's 2-tier shipping shape")
+    func flagOffCompositionWithRealDevObjectsIsShippingShape() {
+        // Release compiles `PersonalAIRemoteDevFlag.isEnabled` to a
+        // constant `false` (`#else` branch) — not observable from a DEBUG
+        // test, and deliberately independent of any `-EvenAIDevRemotePersonalAI`
+        // launch argument a developer may have set locally for a physical
+        // test. What is deterministic and what actually matters:
+        // composition with the flag off, even when handed the real
+        // (DEBUG-only) auth/transport objects, produces exactly the
+        // pre-remote 2-tier chain.
         let tiers = PersonalAIProviderComposition.tiers(
             appleProvider: FakePersonalAIModelProvider(),
-            remoteEnabled: PersonalAIRemoteDevFlag.isEnabled,
+            remoteEnabled: false,
             remoteAuth: PersonalAIRemoteDevFlag.auth,
             remoteTransport: PersonalAIRemoteDevFlag.transport,
             heuristicProvider: FakePersonalAIModelProvider(provider: .heuristic)

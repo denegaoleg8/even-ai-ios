@@ -75,10 +75,16 @@ struct OpenAIResponsesTransport: PersonalAIRemoteTransport {
             // `URLError`, so `RemotePersonalAIModelProvider`'s generic
             // `catch is CancellationError` still catches it and the router
             // never turns a cancellation into a "successful" fallback.
+            Self.logTransport("host=\(proxyHost) requestStarted=yes stage=network safeReason=cancelled")
             throw CancellationError()
         } catch is CancellationError {
+            Self.logTransport("host=\(proxyHost) requestStarted=yes stage=network safeReason=cancelled")
             throw CancellationError()
+        } catch let urlError as URLError {
+            Self.logTransport("host=\(proxyHost) requestStarted=yes stage=network safeReason=networkError urlErrorCode=\(urlError.errorCode)")
+            throw PersonalAIProviderOutcome.transientFailure(reason: "network error")
         } catch {
+            Self.logTransport("host=\(proxyHost) requestStarted=yes stage=network safeReason=networkError")
             throw PersonalAIProviderOutcome.transientFailure(reason: "network error")
         }
 
@@ -86,14 +92,19 @@ struct OpenAIResponsesTransport: PersonalAIRemoteTransport {
         case 200..<300:
             break
         case 401, 403:
+            Self.logTransport("host=\(proxyHost) requestStarted=yes stage=httpResponse httpStatus=\(http.statusCode) safeReason=\(http.statusCode == 401 ? "http401" : "http403")")
             throw PersonalAIProviderOutcome.unavailable(reason: "app-proxy authorization rejected")
         case 408:
+            Self.logTransport("host=\(proxyHost) requestStarted=yes stage=httpResponse httpStatus=\(http.statusCode) safeReason=http408")
             throw PersonalAIProviderOutcome.transientFailure(reason: "proxy timeout")
         case 429:
+            Self.logTransport("host=\(proxyHost) requestStarted=yes stage=httpResponse httpStatus=\(http.statusCode) safeReason=http429")
             throw PersonalAIProviderOutcome.transientFailure(reason: "rate limited")
         case 500..<600:
+            Self.logTransport("host=\(proxyHost) requestStarted=yes stage=httpResponse httpStatus=\(http.statusCode) safeReason=http5xx")
             throw PersonalAIProviderOutcome.transientFailure(reason: "proxy/upstream server error")
         default:
+            Self.logTransport("host=\(proxyHost) requestStarted=yes stage=httpResponse httpStatus=\(http.statusCode) safeReason=httpOther")
             throw PersonalAIProviderOutcome.hardFailure(reason: "unexpected proxy status \(http.statusCode)")
         }
 
@@ -101,8 +112,32 @@ struct OpenAIResponsesTransport: PersonalAIRemoteTransport {
         do {
             responseDTO = try JSONDecoder().decode(OpenAIResponsesResponseDTO.self, from: data)
         } catch {
+            Self.logTransport("host=\(proxyHost) requestStarted=yes stage=decode httpStatus=\(http.statusCode) safeReason=decodeFailure")
             throw PersonalAIProviderOutcome.hardFailure(reason: "malformed response")
         }
-        return try OpenAIResponsesMapper.response(from: responseDTO)
+
+        do {
+            let result = try OpenAIResponsesMapper.response(from: responseDTO)
+            Self.logTransport("host=\(proxyHost) requestStarted=yes stage=success httpStatus=\(http.statusCode) safeReason=ok")
+            return result
+        } catch {
+            Self.logTransport("host=\(proxyHost) requestStarted=yes stage=responseMapping httpStatus=\(http.statusCode) safeReason=emptyOrRejectedOutput")
+            throw error
+        }
+    }
+
+    /// Just the host of `proxyURL` — not a secret (it's a public
+    /// `workers.dev` hostname; the Worker enforces its own auth), useful
+    /// for confirming the endpoint is the intended one. Never the full URL
+    /// with any query, never the Authorization header, never the body.
+    private var proxyHost: String { proxyURL.host ?? "unknown" }
+
+    /// Content-free per-attempt transport diagnostic — `stage`,
+    /// `httpStatus`, a `urlErrorCode` integer, and a fixed-vocabulary
+    /// `safeReason` token only. Never the credential, the Authorization
+    /// header, the request body, or the raw response body (which could
+    /// carry model/user content).
+    private static func logTransport(_ detail: String) {
+        DiagnosticTrace.log("PERSONAL_AI_REMOTE_TRANSPORT", detail)
     }
 }
