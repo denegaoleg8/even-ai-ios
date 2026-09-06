@@ -42,9 +42,25 @@ struct RemotePersonalAIModelProvider: PersonalAIModelProviding {
         // status). `endpointConfigured` is structurally always `yes` here
         // — `PersonalAIProviderComposition` only builds this tier when a
         // transport is wired — but logged for completeness.
-        guard let token = await auth.currentToken() else {
-            Self.log(providerID: providerID, outcome: "failed failureStage=credentialCheck credentialPresent=no endpointConfigured=yes category=unavailable reason=missingCredential")
-            throw PersonalAIProviderOutcome.unavailable(reason: "no remote credential configured")
+        //
+        // The credential is trimmed of surrounding whitespace/newlines and
+        // an empty-after-trim value is treated as *no* credential — same
+        // fail-closed outcome as a missing one. This keeps the emitted
+        // `Authorization: Bearer <token>` header a valid instance of the
+        // proxy's contract (a non-empty token after `Bearer `); an empty
+        // value would otherwise transmit as `Authorization: Bearer `,
+        // whose trailing space the platform strips, leaving `Bearer` —
+        // which the Worker rejects on scheme (`authSchemeInvalid`) before
+        // any comparison. Trimming also removes stray paste whitespace
+        // from an otherwise-correct value so it matches the Worker's
+        // exact `===` (the wire layer already normalizes the header value
+        // the Worker compares against).
+        let rawToken = await auth.currentToken()
+        let token = rawToken?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !token.isEmpty else {
+            let reason = rawToken == nil ? "missingCredential" : "emptyCredential"
+            Self.log(providerID: providerID, outcome: "failed failureStage=credentialCheck credentialPresent=no endpointConfigured=yes category=unavailable reason=\(reason)")
+            throw PersonalAIProviderOutcome.unavailable(reason: "no usable remote credential")
         }
 
         let remoteRequest = Self.remoteRequest(from: request)

@@ -493,4 +493,115 @@ struct RemotePersonalAIProviderTests {
         let result = try await router.generate(request())
         #expect(result.provider == .heuristic)
     }
+
+    // MARK: - app→proxy auth header: exact canonical contract
+    // (root cause of the physical `authSchemeInvalid` 401: an empty
+    //  credential transmitted as `Authorization: Bearer ` → the platform
+    //  strips the trailing space → the Worker sees `Bearer` and rejects on
+    //  scheme before any comparison)
+
+    private func authHeader(_ req: URLRequest?) -> String? {
+        req?.value(forHTTPHeaderField: "Authorization")
+    }
+
+    @Test("a non-empty credential is sent as exactly one 'Bearer <token>' header, token preserved verbatim")
+    func nonEmptyCredentialSentAsCanonicalBearer() async throws {
+        let http = FakeOpenAIProxyHTTPClient(status: 200, body: Data(#"{"output":[{"type":"message","content":[{"type":"output_text","text":"ok"}]}]}"#.utf8))
+        let provider = RemotePersonalAIModelProvider(
+            providerID: "openai",
+            auth: FakePersonalAIRemoteAuth(token: "abc123XYZ+/="),
+            transport: OpenAIResponsesTransport(proxyURL: diagProxyURL, httpClient: http)
+        )
+        _ = try await provider.generate(request())
+        let header = try #require(authHeader(await http.lastRequest))
+        #expect(header == "Bearer abc123XYZ+/=")
+        #expect(header.hasPrefix("Bearer Bearer") == false)   // no duplicate prefix
+    }
+
+    @Test("surrounding whitespace/newlines on the credential are trimmed before it is sent — the wire header matches the Worker's exact comparison")
+    func credentialIsTrimmedBeforeSending() async throws {
+        let http = FakeOpenAIProxyHTTPClient(status: 200, body: Data(#"{"output":[{"type":"message","content":[{"type":"output_text","text":"ok"}]}]}"#.utf8))
+        let provider = RemotePersonalAIModelProvider(
+            providerID: "openai",
+            auth: FakePersonalAIRemoteAuth(token: "  the-real-secret\n"),
+            transport: OpenAIResponsesTransport(proxyURL: diagProxyURL, httpClient: http)
+        )
+        _ = try await provider.generate(request())
+        #expect(authHeader(await http.lastRequest) == "Bearer the-real-secret")
+    }
+
+    @Test("an empty credential ('') fails closed as .unavailable BEFORE any HTTP — reason=emptyCredential, credentialPresent=no, transport never called")
+    func emptyCredentialFailsClosedBeforeHTTP() async throws {
+        let http = FakeOpenAIProxyHTTPClient(status: 200)
+        let provider = RemotePersonalAIModelProvider(
+            providerID: "openai",
+            auth: FakePersonalAIRemoteAuth(token: ""),
+            transport: OpenAIResponsesTransport(proxyURL: diagProxyURL, httpClient: http)
+        )
+        let captured = await StdoutCapture.capture { _ = try? await provider.generate(request()) }
+        #expect(captured.contains("failureStage=credentialCheck"))
+        #expect(captured.contains("credentialPresent=no"))
+        #expect(captured.contains("reason=emptyCredential"))
+        #expect(captured.contains("PERSONAL_AI_REMOTE_TRANSPORT") == false)
+        #expect(await http.requests.isEmpty)
+    }
+
+    @Test("a whitespace-only credential also fails closed as .unavailable before any HTTP")
+    func whitespaceOnlyCredentialFailsClosedBeforeHTTP() async throws {
+        let http = FakeOpenAIProxyHTTPClient(status: 200)
+        let provider = RemotePersonalAIModelProvider(
+            providerID: "openai",
+            auth: FakePersonalAIRemoteAuth(token: "   \n\t "),
+            transport: OpenAIResponsesTransport(proxyURL: diagProxyURL, httpClient: http)
+        )
+        let captured = await StdoutCapture.capture { _ = try? await provider.generate(request()) }
+        #expect(captured.contains("reason=emptyCredential"))
+        #expect(await http.requests.isEmpty)
+    }
+
+    @Test("a nil credential still classifies as reason=missingCredential (distinct from emptyCredential)")
+    func nilCredentialClassifiesAsMissing() async throws {
+        let http = FakeOpenAIProxyHTTPClient(status: 200)
+        let provider = RemotePersonalAIModelProvider(
+            providerID: "openai",
+            auth: FakePersonalAIRemoteAuth(token: nil),
+            transport: OpenAIResponsesTransport(proxyURL: diagProxyURL, httpClient: http)
+        )
+        let captured = await StdoutCapture.capture { _ = try? await provider.generate(request()) }
+        #expect(captured.contains("reason=missingCredential"))
+        #expect(captured.contains("reason=emptyCredential") == false)
+        #expect(await http.requests.isEmpty)
+    }
+
+    @Test("behavior unchanged: an empty credential still ends with the router falling through to heuristic")
+    func emptyCredentialRouterStillFallsThrough() async throws {
+        let apple = FakePersonalAIModelProvider(error: FakePersonalAIError(message: "apple down"))
+        let remote = RemotePersonalAIModelProvider(
+            providerID: "openai",
+            auth: FakePersonalAIRemoteAuth(token: ""),
+            transport: OpenAIResponsesTransport(proxyURL: diagProxyURL, httpClient: FakeOpenAIProxyHTTPClient(status: 200))
+        )
+        let heuristic = FakePersonalAIModelProvider(reply: "heuristic answer", provider: .heuristic)
+        let router = FallbackPersonalAIModelProvider(tiers: [
+            .init(.onDeviceFoundationModel, apple),
+            .init(.remoteCapableProvider, remote),
+            .init(.heuristic, heuristic)
+        ])
+        let result = try await router.generate(request())
+        #expect(result.provider == .heuristic)
+        #expect(result.text == "heuristic answer")
+    }
+
+    @Test("no secret / no Bearer header value appears in the diagnostic output for the empty-credential path")
+    func emptyCredentialDiagnosticIsContentFree() async throws {
+        let http = FakeOpenAIProxyHTTPClient(status: 200)
+        let provider = RemotePersonalAIModelProvider(
+            providerID: "openai",
+            auth: FakePersonalAIRemoteAuth(token: "  "),
+            transport: OpenAIResponsesTransport(proxyURL: diagProxyURL, httpClient: http)
+        )
+        let captured = await StdoutCapture.capture { _ = try? await provider.generate(request()) }
+        #expect(captured.contains("Bearer") == false)
+        #expect(captured.contains("Authorization") == false)
+    }
 }

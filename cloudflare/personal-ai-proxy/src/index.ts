@@ -1,5 +1,5 @@
 import type { Env, OpenAIResponsesRequestBody } from "./types";
-import { isAuthorized } from "./auth";
+import { checkAuth, type AuthResult } from "./auth";
 import { callOpenAI } from "./openai";
 import { categorizeOpenAIStatus, errorResponse, statusForCategory } from "./errors";
 import { resolveMaxOutputTokens, resolveModel } from "./requestPolicy";
@@ -14,9 +14,9 @@ import { resolveMaxOutputTokens, resolveModel } from "./requestPolicy";
  * always resolved server-side via `src/requestPolicy.ts` and the outbound
  * body is rebuilt from the resolved values — the client cannot select an
  * arbitrary vendor model or an unbounded output-token cap. Everything
- * else in the payload passes through unreshaped. **Never deployed from
- * this codebase** — `wrangler deploy` has not been run; all tests use a
- * fake `fetchImpl`.
+ * else in the payload passes through unreshaped. Deployed to Cloudflare
+ * Workers Free for controlled physical-device testing; all local tests
+ * still use a fake `fetchImpl` and never touch the network.
  */
 
 const MAX_REQUEST_BYTES = 32 * 1024; // generous for a chat turn + rendered context; far below a memory dump
@@ -38,11 +38,14 @@ export async function handle(request: Request, env: Env, fetchImpl: typeof fetch
     return new Response("not found", { status: 404 });
   }
 
-  if (!isAuthorized(request, env)) {
+  const auth = checkAuth(request, env);
+  if (!auth.authorized) {
     // Fails closed: unconfigured or wrong app credential never reaches
     // OpenAI. This is the app→proxy trust boundary — entirely separate
     // from `OPENAI_API_KEY` (proxy→OpenAI), checked next only if this
-    // passes.
+    // passes. The rejection is diagnosed (content-free) before the same
+    // response is returned — see `logAuthDiagnostic`.
+    logAuthDiagnostic(request, auth);
     return errorResponse({ category: "unavailable", reason: "app authorization rejected or not configured" });
   }
 
@@ -96,6 +99,24 @@ export async function handle(request: Request, env: Env, fetchImpl: typeof fetch
 
 function byteLength(s: string): number {
   return new TextEncoder().encode(s).length;
+}
+
+/**
+ * Content-free diagnosis of an app→proxy 401. Logs only the classified
+ * `rejectionReason` enum, booleans, and integer lengths from
+ * `checkAuth`'s `AuthDiag` — never a secret value, a hash/fingerprint,
+ * the Authorization header, the request body, or any user/prompt content.
+ * Emitted only on the failure path; a successful auth logs nothing here.
+ */
+function logAuthDiagnostic(request: Request, auth: AuthResult): void {
+  console.log(JSON.stringify({
+    event: "PERSONAL_AI_PROXY_AUTH",
+    authStage: "appProxy",
+    method: request.method,
+    path: new URL(request.url).pathname,
+    rejectionReason: auth.reason,
+    ...auth.diag
+  }));
 }
 
 /**

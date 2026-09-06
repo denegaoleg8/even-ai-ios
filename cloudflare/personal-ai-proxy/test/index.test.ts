@@ -43,6 +43,39 @@ describe("POST /personal-ai/generate — thin proxy contract", () => {
     expect(openai).not.toHaveBeenCalled();
   });
 
+  it("on a 401 it emits one PERSONAL_AI_PROXY_AUTH diagnostic with the classified reason and NO secret/header/body content", async () => {
+    const secret = "TheConfiguredAppProxySecretValueXYZ";
+    const wrongToken = "ADeliberatelyWrongTokenValue999";
+    const envWithSecret: Env = { OPENAI_API_KEY: "sk-test", APP_PROXY_SHARED_SECRET: secret };
+    const bodyWithContext = {
+      model: "gpt-5.4-mini",
+      instructions: "ZebraQuokkaMarmoset private context",
+      input: [{ role: "user", content: "a private question the model should never log" }]
+    };
+    const logs: string[] = [];
+    const spy = vi.spyOn(console, "log").mockImplementation((msg: unknown) => { logs.push(String(msg)); });
+    try {
+      const res = await handle(req(bodyWithContext, { auth: `Bearer ${wrongToken}` }), envWithSecret, fakeOpenAISuccess() as unknown as typeof fetch);
+      expect(res.status).toBe(401);
+    } finally {
+      spy.mockRestore();
+    }
+    const authLog = logs.find((l) => l.includes("PERSONAL_AI_PROXY_AUTH"));
+    expect(authLog).toBeDefined();
+    const parsed = JSON.parse(authLog as string);
+    expect(parsed.rejectionReason).toBe("credentialMismatch");
+    expect(parsed.credentialsEqual).toBe(false);
+    expect(parsed.incomingCredentialLength).toBe(wrongToken.length);
+    expect(parsed.configuredCredentialLength).toBe(secret.length);
+    // nothing sensitive anywhere in the joined log output
+    const joined = logs.join("\n");
+    expect(joined).not.toContain(secret);
+    expect(joined).not.toContain(wrongToken);
+    expect(joined).not.toContain("Bearer");
+    expect(joined).not.toContain("ZebraQuokkaMarmoset");
+    expect(joined).not.toContain("a private question");
+  });
+
   it("rejects when APP_PROXY_SHARED_SECRET itself is unset, even with a bearer header", async () => {
     const unconfigured: Env = { OPENAI_API_KEY: "sk-test" };
     const openai = fakeOpenAISuccess();
