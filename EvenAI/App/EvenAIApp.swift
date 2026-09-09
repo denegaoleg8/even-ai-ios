@@ -117,7 +117,19 @@ struct EvenAIApp: App {
                 ownerID: { PersonalAIContainer.live.ownerBox.ownerID },
                 conversationProfile: { Self.resolveConversationProfile(defaults: .standard) }
             ),
-            glassesChatProvider: glassesChatProvider
+            // Phase 3 — G2 → Personal AI remote reasoning (DEBUG physical-test
+            // path only). A SECOND, asynchronous reply generator that runs the
+            // exact same provider-independent Personal AI router Personal AI
+            // Chat uses (`PersonalAIContainer.live.modelProvider`), wrapped in
+            // the SAME enrichment decorator so it receives only the local,
+            // token-budgeted Personal AI context block — never a raw memory
+            // record — and inherits its memory-disabled / owner-switch /
+            // timeout fallbacks. `nil` in Release and in DEBUG with
+            // `PersonalAIRemoteDevFlag` off, so `AIConversationEngine` runs
+            // exactly its existing local reply path. See
+            // `AIConversationEngine.enhanceRepliesRemotely`.
+            glassesChatProvider: glassesChatProvider,
+            remoteReplyGenerator: Self.remoteG2ReplyGenerator()
         )
         transcriberRouter.onCloudFallback = { [weak liveTranslation] error in
             liveTranslation?.noteCloudFallback(error)
@@ -177,6 +189,41 @@ struct EvenAIApp: App {
               let profile = ConversationProfile(rawValue: saved)
         else { return .auto }
         return profile
+    }
+
+    /// Phase 3 — G2 → Personal AI remote reasoning. Returns the optional
+    /// asynchronous remote reply generator for `AIConversationEngine`, or
+    /// `nil` when the DEBUG-only `PersonalAIRemoteDevFlag` is off — which is
+    /// always the case in a Release build (`PersonalAIRemoteDevFlag.isEnabled`
+    /// is hardcoded `false` there and `.auth` / `.transport` are `nil`, so
+    /// there is nothing to construct a working remote tier from). When
+    /// present it wraps `PersonalAIModelReplyGenerator` — a
+    /// `SuggestedReplyGenerating` over the *same* `any PersonalAIModelProviding`
+    /// router Personal AI Chat uses — in the same
+    /// `PersonalAIContextEnrichingSuggestedReplyGenerator` decorator as the
+    /// local path, so memory retrieval, rendering, `memoryEnabled == false`
+    /// handling, and owner-switch discards are all reused, not re-implemented.
+    /// No OpenAI type, URL, or credential appears here or in any type this
+    /// returns.
+    ///
+    /// `internal` (not `private`) only so a wiring test can assert the
+    /// Release-safe `nil` result when `PersonalAIRemoteDevFlag` is off.
+    static func remoteG2ReplyGenerator() -> (any SuggestedReplyGenerating)? {
+        guard PersonalAIRemoteDevFlag.isEnabled else { return nil }
+        return PersonalAIContextEnrichingSuggestedReplyGenerator(
+            base: PersonalAIModelReplyGenerator(
+                provider: PersonalAIContainer.live.modelProvider,
+                mode: {
+                    switch Self.resolveConversationProfile(defaults: .standard) {
+                    case .meeting: return .meeting
+                    case .conversation, .auto: return .conversation
+                    }
+                }
+            ),
+            contextBuilder: PersonalAIContainer.live.contextBuilder,
+            ownerID: { PersonalAIContainer.live.ownerBox.ownerID },
+            conversationProfile: { Self.resolveConversationProfile(defaults: .standard) }
+        )
     }
 
     var body: some Scene {

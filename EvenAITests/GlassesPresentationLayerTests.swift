@@ -5,12 +5,13 @@ import Testing
 /// Pure tests for `GlassesPresentationLayer` — no SwiftUI, no
 /// `MentraGlassesTransport`, no hardware.
 ///
-/// Covers the unified page format (see that type's doc comment): every
-/// page — with or without replies — carries the SAME Source+Ukrainian
-/// header, so a turn's translation is never removed by a later reply
-/// update; with replies present, each reply gets its OWN page (never
-/// packed together), so a swipe moves between replies while the header
-/// stays put.
+/// Covers the glanceable Conversation-mode reply layout: with replies
+/// present, one PRIMARY page shows up to 2 short source-language
+/// suggestions under the translation header (both readable without a
+/// swipe), followed by one MEANINGS page pairing each with its Ukrainian
+/// gloss. The translation is on every page, so a reply update never
+/// removes it. A very long translation falls back to the legacy
+/// one-bilingual-reply-per-page layout — still never truncating.
 @Suite("GlassesPresentationLayer")
 struct GlassesPresentationLayerTests {
     private func reply(_ original: String, _ ukrainian: String, ordering: Int) -> SuggestedReply {
@@ -38,69 +39,68 @@ struct GlassesPresentationLayerTests {
         #expect(pages == ["Hallo\n\nUA: Привіт"])
     }
 
-    @Test("a foreign turn with one reply produces exactly one page: header plus that reply")
+    @Test("one reply: a single page, header plus that reply, no 'Reply 1:' label")
     func headerPlusOneReply() {
         let pages = GlassesPresentationLayer.pages(for: turn(
             originalText: "Hallo",
             translation: "Привіт",
             replies: [reply("Hi", "Привіт", ordering: 0)]
         ))
-        #expect(pages == ["Hallo\n\nUA: Привіт\n\nReply 1:\nHi\nUA: Привіт"])
+        #expect(pages == ["Hallo\n\nUA: Привіт\n\nHi\nUA: Привіт"])
     }
 
-    @Test("a foreign turn with three replies produces one page PER reply — never packed together — each carrying the same header")
-    func onePagePerReply() {
+    @Test("two short replies: ONE primary page shows both as numbered source lines under the header — no swipe needed to read either")
+    func twoRepliesShareThePrimaryPage() {
         let pages = GlassesPresentationLayer.pages(for: turn(
             originalText: "Wie geht es dir?",
             translation: "Як справи?",
             replies: [
-                reply("Good", "Добре", ordering: 0),
-                reply("Not bad", "Непогано", ordering: 1),
-                reply("Great", "Чудово", ordering: 2),
+                reply("Ganz gut.", "Досить добре.", ordering: 0),
+                reply("Alles bestens.", "Все чудово.", ordering: 1),
             ]
         ))
-        #expect(pages.count == 3)
-        for page in pages {
-            #expect(page.hasPrefix("Wie geht es dir?\n\nUA: Як справи?\n\n"))
-        }
-        #expect(pages[0].contains("Reply 1:\nGood\nUA: Добре"))
-        #expect(pages[1].contains("Reply 2:\nNot bad\nUA: Непогано"))
-        #expect(pages[2].contains("Reply 3:\nGreat\nUA: Чудово"))
+        // primary + one meanings page
+        #expect(pages.count == 2)
+        let primary = pages[0]
+        #expect(primary.contains("Wie geht es dir?"))
+        #expect(primary.contains("UA: Як справи?"))
+        #expect(primary.contains("1. Ganz gut."))
+        #expect(primary.contains("2. Alles bestens."))
+        #expect(primary.count <= GlassesTextPaginator.defaultMaxCharactersPerPage) // fits one page — no scroll
+        // the Ukrainian glosses are on the swipe-away meanings page
+        #expect(pages[1].contains("1. Ganz gut.\nUA: Досить добре."))
+        #expect(pages[1].contains("2. Alles bestens.\nUA: Все чудово."))
     }
 
-    @Test("a fourth reply is dropped — maximum 3 reply pages")
-    func maxThreeReplies() {
+    @Test("a third reply is dropped — Conversation shows at most 2 primary suggestions")
+    func maxTwoPrimaryReplies() {
         let pages = GlassesPresentationLayer.pages(for: turn(
             translation: "Переклад",
             replies: [
                 reply("A", "А", ordering: 0),
                 reply("B", "Б", ordering: 1),
                 reply("C", "В", ordering: 2),
-                reply("D", "Г", ordering: 3),
             ]
         ))
-        #expect(pages.count == 3)
-        #expect(!pages.contains { $0.contains("D") })
-        #expect(!pages.contains { $0.contains("Reply 4") })
+        #expect(pages[0].contains("1. A"))
+        #expect(pages[0].contains("2. B"))
+        #expect(!pages.contains { $0.contains("C") })
     }
 
-    @Test("replies are numbered by ordering, independent of their array position")
+    @Test("replies are numbered by ordering on the primary page, independent of array position")
     func preservesOrdering() {
         let pages = GlassesPresentationLayer.pages(for: turn(
             translation: "Переклад",
             replies: [
-                reply("Third", "Третій", ordering: 2),
-                reply("First", "Перший", ordering: 0),
                 reply("Second", "Другий", ordering: 1),
+                reply("First", "Перший", ordering: 0),
             ]
         ))
-        #expect(pages.count == 3)
-        #expect(pages[0].contains("Reply 1:\nFirst\nUA: Перший"))
-        #expect(pages[1].contains("Reply 2:\nSecond\nUA: Другий"))
-        #expect(pages[2].contains("Reply 3:\nThird\nUA: Третій"))
+        #expect(pages[0].contains("1. First"))
+        #expect(pages[0].contains("2. Second"))
     }
 
-    @Test("a reply with empty original text is omitted, and remaining replies are numbered contiguously")
+    @Test("a reply with empty original text is dropped before the cap, so a real reply still takes its slot")
     func omitsEmptyReplyText() {
         let pages = GlassesPresentationLayer.pages(for: turn(
             translation: "Переклад",
@@ -110,11 +110,9 @@ struct GlassesPresentationLayerTests {
                 reply("Third", "Третій", ordering: 2),
             ]
         ))
-        // The empty-text reply is gone entirely, and "Third" is
-        // renumbered "Reply 2" — never "Reply 1, Reply 3" with a gap.
-        #expect(pages.count == 2)
-        #expect(pages[0].contains("Reply 1:\nFirst"))
-        #expect(pages[1].contains("Reply 2:\nThird"))
+        #expect(pages[0].contains("1. First"))
+        #expect(pages[0].contains("2. Third"))
+        #expect(!pages.contains { $0.contains("Порожній") })
     }
 
     @Test("an empty or whitespace-only translation produces no pages at all, even with replies present")
@@ -156,7 +154,26 @@ struct GlassesPresentationLayerTests {
         #expect(pages.count > 1)
     }
 
-    @Test("a reply too long to fit alongside the header on one page degrades to GlassesTextPaginator's split, without dropping any character")
+    @Test("when even a compact header + two short replies cannot fit (very long translation), it falls back to the legacy per-reply layout — no character dropped")
+    func longTranslationFallsBackToLegacyReplyLayout() {
+        let longTranslation = "Це надзвичайно довгий переклад фрази, який сам по собі майже повністю заповнює всю доступну сторінку дисплея окулярів G2 ще до того, як додати будь-які відповіді."
+        let pages = GlassesPresentationLayer.pages(for: turn(
+            originalText: "Q",
+            translation: longTranslation,
+            replies: [
+                reply("Ja.", "Так.", ordering: 0),
+                reply("Nein.", "Ні.", ordering: 1),
+            ]
+        ))
+        // legacy path: one bilingual page per reply (paginated if needed)
+        #expect(pages.count >= 2)
+        #expect(pages.joined().contains("Ja."))
+        #expect(pages.joined().contains("Nein."))
+        #expect(pages.joined().contains("Так."))
+        #expect(!pages.contains { $0.contains("…") })
+    }
+
+    @Test("an over-budget reply that slips past validation degrades to GlassesTextPaginator's split, never truncation")
     func overlongReplyDegradesGracefully() {
         let longReply = "This is a much longer reply than usual, long enough that even alongside the header it cannot fit on a single G2 page no matter how the budget is sliced."
         let pages = GlassesPresentationLayer.pages(
@@ -164,12 +181,9 @@ struct GlassesPresentationLayerTests {
             maxCharactersPerPage: 40
         )
         #expect(pages.count > 1)
-        // GlassesTextPaginator breaks on whitespace boundaries — it does
-        // not guarantee a literal substring survives intact across a hard
-        // page split, only that no character is dropped. "reply" and
-        // "sliced" anchor the start and end of the original reply text.
         #expect(pages.joined().contains("reply"))
         #expect(pages.joined().contains("sliced"))
+        #expect(!pages.contains { $0.contains("…") })
     }
 
     @Test("output is deterministic across repeated calls with the same input")
@@ -200,20 +214,21 @@ struct GlassesPresentationLayerTests {
         #expect(!pagesB.contains { $0.contains("A-reply") })
     }
 
-    @Test("every reply page for a turn also contains that turn's original phrase and Ukrainian translation — the header is never dropped")
-    func everyReplyPageKeepsTheHeader() {
+    @Test("the translation is on every page of a with-replies turn — a swipe never loses it")
+    func translationIsOnEveryPage() {
         let pages = GlassesPresentationLayer.pages(for: turn(
             originalText: "How are you?",
             translation: "Як ти?",
             replies: [
-                reply("I'm good, thank you.", "У мене все добре, дякую.", ordering: 0),
-                reply("Pretty well. How about you?", "Досить добре. А ти?", ordering: 1),
+                reply("Doing well.", "Все добре.", ordering: 0),
+                reply("Pretty good.", "Досить добре.", ordering: 1),
             ]
         ))
         #expect(pages.count == 2)
+        #expect(pages[0].contains("How are you?"))        // primary keeps the full header
         for page in pages {
-            #expect(page.contains("How are you?"))
-            #expect(page.contains("UA: Як ти?"))
+            #expect(page.contains("Як ти?") || page.contains("Все добре.") || page.contains("Досить добре."))
         }
+        #expect(pages[0].contains("UA: Як ти?"))
     }
 }

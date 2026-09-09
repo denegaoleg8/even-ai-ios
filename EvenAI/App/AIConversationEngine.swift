@@ -389,6 +389,46 @@ final class AIConversationEngine {
     /// a new session's sequence numbers start fresh.
     private var turnSequenceCounter = 0
     private var highestDisplayedTurnSequence = 0
+
+    /// **Phase 3 (DEBUG remote path) — reply presentation state, per turn.**
+    /// One entry per turn that reached the reply stage while remote
+    /// enrichment was wired. Tracks the held local replies, the remote
+    /// result (once it lands), whether the grace window has elapsed, and
+    /// which source (if any) has actually been published to G2 for that
+    /// turn — so `presentReplyRegion(turnID:)` can always pick the best
+    /// available source deterministically and idempotently. Pruned as soon
+    /// as a newer turn displays (`pruneReplyPresentationsOlderThan(_:)`),
+    /// and cleared wholesale on `start()` / session teardown. Empty — and
+    /// never written — whenever `remoteReplyGenerator` is `nil`.
+    private var replyPresentationByTurn: [ConversationTurn.ID: ReplyPresentationState] = [:]
+
+    private enum ReplySource: String { case local, remote }
+
+    private struct ReplyPresentationState {
+        /// The turn's global display-ordering slot — compared against
+        /// `highestDisplayedTurnSequence` exactly like every other stage.
+        let sequence: Int
+        /// When the utterance started — for the same end-to-end latency
+        /// diagnostics the immediate path logs.
+        let turnStartTime: Date
+        /// `effectiveDisplayProfile == .meeting` captured at hold time, so
+        /// the page builder choice can't drift between hold and present.
+        let isMeeting: Bool
+        /// The turn carrying the immediately-generated local replies —
+        /// always present; this is the fallback.
+        var localTurn: ConversationTurn
+        /// The turn carrying the remote-enriched replies — set once (and
+        /// only if) remote enrichment succeeds for this turn.
+        var remoteTurn: ConversationTurn?
+        /// `true` once the grace window has elapsed OR remote has failed /
+        /// timed out / had nothing to personalise with — i.e. "stop waiting,
+        /// the local fallback is now allowed to show."
+        var graceElapsed = false
+        /// Which source was last actually published to G2 for this turn —
+        /// `nil` until the first publish. Prevents re-publishing the same
+        /// source and lets a diagnostic say "first display" vs "replaced".
+        var shownSource: ReplySource?
+    }
     /// Identifies the utterance currently in progress (partials received,
     /// no final yet) — `nil` between utterances. Not a `ConversationTurn`
     /// id and never becomes one; purely a correlation token so a
@@ -538,6 +578,45 @@ final class AIConversationEngine {
     /// process's lifetime, and this repo's own convention (see
     /// `translationTimeout`) is to bound every awaited external call.
     private let repliesTimeout: Duration
+    /// **Phase 3 (DEBUG physical-test path).** An optional *second*,
+    /// asynchronous `SuggestedReplyGenerating` — same provider-agnostic
+    /// protocol as `replyGenerator` — intended for a slower, more capable
+    /// remote reasoning generator. The engine names no concrete generator and
+    /// holds no credential; whatever is injected here is entirely the
+    /// composition root's concern (`EvenAIApp`), which only wires one at all
+    /// under a DEBUG dev flag. `nil` (the default, and always so in Release)
+    /// means this whole feature is inert — the engine runs exactly its
+    /// existing local reply path. When present it is invoked strictly *after*
+    /// the immediate local replies have been shown, on a cancellable child
+    /// task, and its result replaces the local replies for the same turn only
+    /// if that turn is still current (see `enhanceRepliesRemotely`). It never
+    /// touches translation, transcription, the transport, or the microphone.
+    private let remoteReplyGenerator: SuggestedReplyGenerating?
+    /// Bounds one turn's `remoteReplyGenerator.generateReplies(for:context:)`
+    /// call — same reasoning as `repliesTimeout`. On elapse the local replies
+    /// already on the glasses are simply kept. Deliberately shorter than the
+    /// underlying `RemotePersonalAIModelProvider`'s own 20 s ceiling so a
+    /// stuck remote reasoning call is abandoned well before it.
+    private let remoteRepliesTimeout: Duration
+
+    /// **Phase 3 (DEBUG remote path) — reply *presentation* grace window.**
+    ///
+    /// Separates reply *generation* from reply *presentation*. When remote
+    /// enrichment is wired AND eligible for a turn, the immediately-generated
+    /// local replies are held as a fallback rather than shown at once — so the
+    /// user does not see a low-value generic suggestion ("Thank you for
+    /// sharing") flash for ~1 s before the good remote answer replaces it. If
+    /// the remote answer lands within this window it is shown directly and the
+    /// user never sees the local one; if the window elapses first (or remote
+    /// fails / times out / has nothing to personalise with) the held local
+    /// reply is shown, and a later remote answer for that same still-current
+    /// turn may still replace it. Translation and listening are never gated by
+    /// this — only the reply region waits, and only by this bounded amount.
+    /// `nil` `remoteReplyGenerator` (Release, or DEBUG flag off) bypasses the
+    /// whole mechanism: local replies display immediately, exactly as before.
+    /// Injected so physical testing can tune it without a rebuild and tests
+    /// can drive it at a few milliseconds.
+    private let replyPresentationGrace: Duration
 
     /// Persisted `sourceLanguageMode` storage key — `UserDefaults`, same
     /// pattern as `GlassesChatProvider`'s reserved-chat-id persistence,
@@ -558,7 +637,10 @@ final class AIConversationEngine {
         glassesChatProvider: GlassesChatProvider? = nil,
         duplicateSuppressionWindow: TimeInterval = 2,
         defaults: UserDefaults = .standard,
-        repliesTimeout: Duration = .seconds(15)
+        repliesTimeout: Duration = .seconds(15),
+        remoteReplyGenerator: SuggestedReplyGenerating? = nil,
+        remoteRepliesTimeout: Duration = .seconds(8),
+        replyPresentationGrace: Duration = .milliseconds(1200)
     ) {
         self.glassesTransport = glassesTransport
         self.transcriber = transcriber
@@ -570,6 +652,9 @@ final class AIConversationEngine {
         self.duplicateSuppressionWindow = duplicateSuppressionWindow
         self.defaults = defaults
         self.repliesTimeout = repliesTimeout
+        self.remoteReplyGenerator = remoteReplyGenerator
+        self.remoteRepliesTimeout = remoteRepliesTimeout
+        self.replyPresentationGrace = replyPresentationGrace
         if let saved = defaults.string(forKey: Self.sourceLanguageModeDefaultsKey),
            let savedMode = SourceLanguageMode(rawValue: saved) {
             self.sourceLanguageMode = savedMode
@@ -844,6 +929,7 @@ final class AIConversationEngine {
         autoLockedLanguage = nil
         turnSequenceCounter = 0
         highestDisplayedTurnSequence = 0
+        replyPresentationByTurn.removeAll()
         currentTurnDisplayState = .none
         displayMode = .followLive
         sessionMetrics = ConversationSessionMetrics()
@@ -971,6 +1057,9 @@ final class AIConversationEngine {
         // attempting it, and avoids leaving orphaned tasks running).
         turnTasks.forEach { $0.cancel() }
         turnTasks.removeAll()
+        // A held local reply for a session that is ending must never be
+        // displayed by a grace task that hasn't been cancelled yet.
+        replyPresentationByTurn.removeAll()
         resetUtteranceState()
         await transcriber.stopTranscribing()
         try? await glassesTransport.setMicrophoneEnabled(false)
@@ -1191,17 +1280,17 @@ final class AIConversationEngine {
             return
         }
         guard let liveTurn = agentContextStore.session.latestTurn else { return }
-        // `GlassesPresentationLayer.pages(for:)` produces exactly one
-        // page PER reply — page `k` is the header plus
-        // `suggestedReplies[k]` (page 0 always shows `suggestedReplies[0]`
-        // merged with the live header when a reply exists, which is
-        // still `.followLive` by the page-0 convention above — it only
-        // becomes a genuinely browsable, DISTINCT `.browsingReplies` page
-        // starting at index 1, showing `suggestedReplies[index]`). So an
-        // index strictly less than the current reply count is a reply
-        // page; anything at or beyond it is history.
-        let replyCount = liveTurn.suggestedReplies.count
-        if index < replyCount {
+        // The glanceable layout no longer emits exactly one page per reply
+        // (Conversation: a primary page + at most one glosses page;
+        // Meeting: a header page + up to three reply pages). Ask the
+        // presentation layer how many pages are "reply region" for THIS
+        // turn — pages below that boundary are the live turn's reply/gloss
+        // content (`.followLive` / `.browsingReplies`); at or beyond it is
+        // the trailing history look-back page.
+        let replyRegionPages = GlassesPresentationLayer.replyRegionPageCount(
+            for: liveTurn, meeting: effectiveDisplayProfile == .meeting
+        )
+        if index < replyRegionPages {
             let newMode = DisplayMode.browsingReplies(turnID: liveTurn.id, replyIndex: index)
             guard newMode != displayMode else { return }
             displayMode = newMode
@@ -1785,6 +1874,10 @@ final class AIConversationEngine {
             return
         }
         highestDisplayedTurnSequence = utteranceSequence
+        // A newer utterance is now the live display — any older turn's
+        // still-held local reply (Phase 3) is stale and must be dropped,
+        // exactly as its translation-stage counterpart would be.
+        pruneReplyPresentationsOlderThan(utteranceSequence)
         // Conversation Mode: the user has manually navigated G2 away
         // from the live page to review history — never yank it back or
         // overwrite what they're reading with a provisional update.
@@ -1947,6 +2040,7 @@ final class AIConversationEngine {
             return
         }
         highestDisplayedTurnSequence = sequence
+        pruneReplyPresentationsOlderThan(sequence)
 
         // Suggested-reply generation starts now, concurrently with the G2
         // display call below — translation display must never wait on
@@ -2184,7 +2278,7 @@ final class AIConversationEngine {
         // depends overwhelmingly on the last few turns, not the full
         // session history.
         let context = SuggestedReplyContext(
-            recentTurns: Array(agentContextStore.session.turns.filter { $0.id != turnID }.suffix(6)),
+            recentTurns: Array(agentContextStore.session.turns.filter { $0.id != turnID }.suffix(4)),
             contextItems: agentContextStore.session.contextItems
         )
         let replies: [SuggestedReply]
@@ -2279,6 +2373,9 @@ final class AIConversationEngine {
         // ACTIVELY shown, not about history), no network involved.
         // `glassesChatProvider` being `nil` (e.g. in a test) simply means
         // this is never attempted, same as the turn-append in `processTurn`.
+        // Happens regardless of the remote/immediate branch below — history
+        // records the local replies now; a better remote set is appended
+        // later by `enhanceRepliesRemotely` if it lands.
         if let glassesChatProvider {
             let repliesForChat = updatedTurn.suggestedReplies
             let originalTextForChat = updatedTurn.originalText
@@ -2293,47 +2390,196 @@ final class AIConversationEngine {
             }
         }
 
-        // Meeting Mode restoration: replies must ALSO reach G2 — never
-        // fully suppressed the way they used to be — but Meeting Mode's
-        // own priority order ("live speech > translation/history >
-        // replies") means they must never REPLACE what's actively shown.
-        // `meetingConversationPages(for:previousTurn:)` keeps page 0 as
-        // the plain header/transcript (identical to what's already on
-        // screen), with reply pages appended afterward as additional,
-        // swipeable — but not auto-shown — content. Conversation profile
-        // is unchanged: `conversationPages(for:previousTurn:)` merges the
-        // first reply directly onto page 0, so it's shown immediately.
-        // Auto resolves to whichever of the two `effectiveDisplayProfile`
-        // decided fits the recent conversation right now (see that
-        // property's own doc comment) — the SAME two page builders either
-        // way; Auto never invents a third display shape.
-        let replyPages = effectiveDisplayProfile == .meeting
-            ? GlassesPresentationLayer.meetingConversationPages(for: updatedTurn, previousTurn: previousTurn(before: turnID))
-            : GlassesPresentationLayer.conversationPages(for: updatedTurn, previousTurn: previousTurn(before: turnID))
-        DiagnosticTrace.log("REAL_TURN_TRACE", "PAGES stage=withReplies turnID=\(turnID) count=\(replyPages.count) mode=\(conversationProfile.rawValue)")
-        DiagnosticTrace.log("SUGGESTED_REPLIES_PAGES_CREATED", "id=\(turnID) count=\(replyPages.count)")
-        let replyDisplayStart = Date()
-        // Conversation Mode: never overwrite what the user is manually
-        // reviewing. The reply is still recorded in history above
-        // (`agentContextStore.updateTurn(updatedTurn)`) — only the G2
-        // send is skipped.
-        guard followLive else {
-            DiagnosticTrace.log("FOLLOW_LIVE_DISPLAY_SKIPPED", "stage=withReplies turnID=\(turnID)")
-            DiagnosticTrace.log("TURN_PIPELINE_RELEASED", "id=\(turnID) reason=followLiveDisabled")
+        let isMeetingDisplay = effectiveDisplayProfile == .meeting
+
+        guard remoteReplyGenerator != nil else {
+            // No DEBUG remote path — display the local replies immediately,
+            // byte-for-byte the behaviour that shipped before Phase 3's
+            // presentation gate.
+            await displayReplyRegion(
+                turn: updatedTurn, sequence: sequence, source: .local,
+                isMeeting: isMeetingDisplay, turnStartTime: turnStartTime,
+                graceElapsed: true
+            )
+            DiagnosticTrace.log("TURN_PIPELINE_RELEASED", "id=\(turnID) reason=repliesComplete")
             return
         }
+
+        // DEBUG remote path. Generation is done (the local replies are
+        // recorded in `agentContextStore` above). PRESENTATION is deferred:
+        // hold the local replies as the fallback, start the grace window,
+        // and give remote enrichment a chance to land first so the user
+        // never sees a generic local suggestion flash before it. Translation
+        // is already on G2 — only the reply region waits, and only for
+        // `replyPresentationGrace`.
+        replyPresentationByTurn[turnID] = ReplyPresentationState(
+            sequence: sequence,
+            turnStartTime: turnStartTime,
+            isMeeting: isMeetingDisplay,
+            localTurn: updatedTurn
+        )
+        DiagnosticTrace.log(
+            "REPLIES_PRESENTATION",
+            "turnSequence=\(sequence) localHeld=yes graceMs=\(Int(replyPresentationGrace.milliseconds)) reason=remoteEligible"
+        )
+        scheduleRemoteReplyEnrichment(for: updatedTurn, sequence: sequence, turnStartTime: turnStartTime)
+
+        let graceTask = Task { [weak self] in
+            try? await Task.sleep(for: self?.replyPresentationGrace ?? .zero)
+            guard let self else { return }
+            await self.replyPresentationGraceElapsed(turnID: turnID, sequence: sequence)
+        }
+        turnTasks.append(graceTask)
+        DiagnosticTrace.log("TURN_PIPELINE_RELEASED", "id=\(turnID) reason=repliesHeldForRemote")
+    }
+
+    /// The grace window for a held local reply has elapsed — if remote
+    /// enrichment hasn't already displayed (or superseded the turn), the
+    /// held local reply is now shown. A no-op if the entry is gone (newer
+    /// turn / session stop) or remote already won.
+    private func replyPresentationGraceElapsed(turnID: ConversationTurn.ID, sequence: Int) async {
+        guard var state = replyPresentationByTurn[turnID], state.sequence == sequence else { return }
+        guard !state.graceElapsed else { return }
+        state.graceElapsed = true
+        replyPresentationByTurn[turnID] = state
+        DiagnosticTrace.log("REPLIES_PRESENTATION", "turnSequence=\(sequence) source=local action=graceElapsed")
+        await presentReplyRegion(turnID: turnID)
+    }
+
+    /// Publishes the best currently-available reply source for `turnID` to
+    /// G2 — remote if it has landed, otherwise the held local reply once the
+    /// grace window is over. Idempotent (never re-publishes the same
+    /// source), stale-safe (same sequence gate as every other stage), and
+    /// deterministic under the local/remote race: because it always prefers
+    /// `remoteTurn` when present and `remoteTurn` is only ever set (never
+    /// cleared), a remote answer that lands while a local publish is still
+    /// in flight is re-published right after and wins.
+    private func presentReplyRegion(turnID: ConversationTurn.ID) async {
+        guard var state = replyPresentationByTurn[turnID] else { return }
+
+        let source: ReplySource
+        let turn: ConversationTurn
+        if let remoteTurn = state.remoteTurn {
+            source = .remote
+            turn = remoteTurn
+        } else if state.graceElapsed {
+            source = .local
+            turn = state.localTurn
+        } else {
+            return // still inside the grace window; remote may yet arrive
+        }
+
+        guard state.shownSource != source else { return }
+        guard !turn.suggestedReplies.isEmpty else { return }
+        guard state.sequence >= highestDisplayedTurnSequence else {
+            DiagnosticTrace.log("REPLIES_PRESENTATION", "turnSequence=\(state.sequence) source=\(source.rawValue) action=skipStale")
+            replyPresentationByTurn.removeValue(forKey: turnID)
+            return
+        }
+
+        // Never push over a deliberate look-back through history. Browsing
+        // THIS turn's own reply region is fine — a local→remote upgrade for
+        // the page the user is already on is wanted, not an interruption.
+        let browsingThisTurnsReplies: Bool = {
+            if case .browsingReplies(let browsedTurnID, _) = displayMode { return browsedTurnID == turnID }
+            return false
+        }()
+        guard followLive || browsingThisTurnsReplies else {
+            DiagnosticTrace.log(
+                "REPLIES_PRESENTATION",
+                "turnSequence=\(state.sequence) source=\(source.rawValue) action=storeOnly reason=userBrowsingElsewhere"
+            )
+            return
+        }
+
+        let replyPages = state.isMeeting
+            ? GlassesPresentationLayer.meetingConversationPages(for: turn, previousTurn: previousTurn(before: turnID))
+            : GlassesPresentationLayer.conversationPages(for: turn, previousTurn: previousTurn(before: turnID))
+        let replyRegionPages = GlassesPresentationLayer.replyRegionPageCount(for: turn, meeting: state.isMeeting)
+        let glossPages = max(0, replyRegionPages - 1)
+        let hadShownBefore = state.shownSource != nil
+
+        state.shownSource = source
+        replyPresentationByTurn[turnID] = state // commit BEFORE the await
+
+        let replyDisplayStart = Date()
         do {
-            DiagnosticTrace.log("REAL_TURN_TRACE", "DISPLAY_REQUEST stage=withReplies turnID=\(turnID)")
-            DiagnosticTrace.log("SUGGESTED_REPLIES_DISPLAY_REQUEST", "turnID=\(turnID)")
+            try await glassesTransport.displayPages(replyPages)
+            currentTurnDisplayState = .withReplies(turnID: turnID, replyCount: turn.suggestedReplies.count)
+            if browsingThisTurnsReplies && !followLive {
+                displayMode = .followLive
+                DiagnosticTrace.log("DISPLAY_MODE_CHANGED", "mode=followLive reason=replyRegionRefreshed")
+            }
+            let action: String
+            switch source {
+            case .remote: action = hadShownBefore ? "replaceFallback" : "displayBeforeFallback"
+            case .local: action = state.graceElapsed ? "displayAfterGrace" : "displayImmediate"
+            }
+            let now = Date()
+            DiagnosticTrace.log("REPLIES_PRESENTATION", "turnSequence=\(state.sequence) source=\(source.rawValue) action=\(action)")
+            DiagnosticTrace.log(
+                "G2_REPLY_PAGES",
+                "pageCount=\(replyPages.count) replyRegionPages=\(replyRegionPages) glossPages=\(glossPages) published=yes source=\(source.rawValue)"
+            )
+            DiagnosticTrace.log("REPLIES_DISPLAYED", "turnID=\(turnID) replyCount=\(turn.suggestedReplies.count) source=\(source.rawValue)")
+            DiagnosticTrace.log(
+                "LATENCY_TRACE",
+                "REPLIES_DISPLAY_LATENCY_MS id=\(turnID) value=\(Int(now.timeIntervalSince(replyDisplayStart) * 1000))"
+            )
+            DiagnosticTrace.log(
+                "LATENCY_TRACE",
+                "TOTAL_REPLIES_LATENCY_MS id=\(turnID) value=\(Int(now.timeIntervalSince(state.turnStartTime) * 1000))"
+            )
+        } catch {
+            sessionMetrics.displayFailureCount += 1
+            DiagnosticTrace.log(
+                "REPLIES_PRESENTATION",
+                "turnSequence=\(state.sequence) source=\(source.rawValue) action=displayFailed error=\(error)"
+            )
+        }
+    }
+
+    /// Directly builds and publishes one turn's reply pages — the immediate,
+    /// non-deferred path (no `remoteReplyGenerator` wired), and the shared
+    /// page-building the deferred `presentReplyRegion(turnID:)` mirrors.
+    /// `graceElapsed` here is always `true` (this call *is* the decision to
+    /// show); it only shapes the diagnostic.
+    private func displayReplyRegion(
+        turn: ConversationTurn, sequence: Int, source: ReplySource,
+        isMeeting: Bool, turnStartTime: Date, graceElapsed: Bool
+    ) async {
+        let turnID = turn.id
+        let replyPages = isMeeting
+            ? GlassesPresentationLayer.meetingConversationPages(for: turn, previousTurn: previousTurn(before: turnID))
+            : GlassesPresentationLayer.conversationPages(for: turn, previousTurn: previousTurn(before: turnID))
+        let replyRegionPages = GlassesPresentationLayer.replyRegionPageCount(for: turn, meeting: isMeeting)
+        let glossPages = max(0, replyRegionPages - 1)
+        DiagnosticTrace.log("REAL_TURN_TRACE", "PAGES stage=withReplies turnID=\(turnID) count=\(replyPages.count) mode=\(conversationProfile.rawValue)")
+        DiagnosticTrace.log(
+            "SUGGESTED_REPLIES_PAGES_CREATED",
+            "id=\(turnID) count=\(replyPages.count) replyRegionPages=\(replyRegionPages) glossOnPage0=\(replyRegionPages == 1 ? "yes" : "no") source=\(source.rawValue)"
+        )
+        guard sequence >= highestDisplayedTurnSequence else {
+            DiagnosticTrace.log("REPLIES_PRESENTATION", "turnSequence=\(sequence) source=\(source.rawValue) action=skipStale")
+            return
+        }
+        guard followLive else {
+            DiagnosticTrace.log("FOLLOW_LIVE_DISPLAY_SKIPPED", "stage=withReplies turnID=\(turnID)")
+            return
+        }
+        let replyDisplayStart = Date()
+        do {
             DiagnosticTrace.log("SUGGESTED_REPLIES_AUTO_DISPLAY_START", "id=\(turnID)")
             try await glassesTransport.displayPages(replyPages)
-            currentTurnDisplayState = .withReplies(turnID: turnID, replyCount: updatedTurn.suggestedReplies.count)
+            currentTurnDisplayState = .withReplies(turnID: turnID, replyCount: turn.suggestedReplies.count)
             let now = Date()
-            DiagnosticTrace.log("REAL_TURN_TRACE", "DISPLAY_DONE stage=withReplies turnID=\(turnID)")
-            DiagnosticTrace.log("SUGGESTED_REPLIES_DISPLAY_DONE", "turnID=\(turnID)")
             DiagnosticTrace.log("SUGGESTED_REPLIES_AUTO_DISPLAY_DONE", "id=\(turnID)")
-            DiagnosticTrace.log("REPLIES_DISPLAYED", "turnID=\(turnID) replyCount=\(updatedTurn.suggestedReplies.count)")
-            DiagnosticTrace.log("LATENCY_TRACE", "REPLIES_DISPLAY_TS id=\(turnID) value=\(now.timeIntervalSince1970)")
+            DiagnosticTrace.log("REPLIES_PRESENTATION", "turnSequence=\(sequence) source=\(source.rawValue) action=displayImmediate")
+            DiagnosticTrace.log(
+                "G2_REPLY_PAGES",
+                "pageCount=\(replyPages.count) replyRegionPages=\(replyRegionPages) glossPages=\(glossPages) published=yes source=\(source.rawValue)"
+            )
+            DiagnosticTrace.log("REPLIES_DISPLAYED", "turnID=\(turnID) replyCount=\(turn.suggestedReplies.count) source=\(source.rawValue)")
             DiagnosticTrace.log(
                 "LATENCY_TRACE",
                 "REPLIES_DISPLAY_LATENCY_MS id=\(turnID) value=\(Int(now.timeIntervalSince(replyDisplayStart) * 1000))"
@@ -2345,10 +2591,224 @@ final class AIConversationEngine {
         } catch {
             sessionMetrics.displayFailureCount += 1
             DiagnosticTrace.log("LIVE_TRACE", "displayPages (suggested replies) failed: \(error)")
-            DiagnosticTrace.log("REAL_TURN_TRACE", "DISPLAY_REQUEST failed stage=withReplies turnID=\(turnID) error=\(error)")
             DiagnosticTrace.log("SUGGESTED_REPLIES_DISPLAY_ERROR", "turnID=\(turnID) error=\(error)")
         }
-        DiagnosticTrace.log("TURN_PIPELINE_RELEASED", "id=\(turnID) reason=repliesComplete")
+    }
+
+    /// Drops every held reply presentation for a turn older than `sequence`
+    /// — a newer turn has displayed, so an older turn's still-pending local
+    /// fallback must never now appear.
+    private func pruneReplyPresentationsOlderThan(_ sequence: Int) {
+        for (id, state) in replyPresentationByTurn where state.sequence < sequence {
+            replyPresentationByTurn.removeValue(forKey: id)
+            DiagnosticTrace.log("REPLIES_PRESENTATION", "turnSequence=\(state.sequence) action=discardedNewerTurnDisplayed")
+        }
+    }
+
+    // MARK: - Phase 3: asynchronous remote reply enrichment
+
+    /// Schedules (never awaits) the optional remote reply enrichment for one
+    /// turn. An immediate no-op unless `remoteReplyGenerator` is wired (DEBUG
+    /// dev flag only) and this turn is still the newest to have displayed. The
+    /// spawned task is tracked in `turnTasks` so `stop()` cancels it; it is
+    /// deliberately not awaited, so the local reply display and every other
+    /// pipeline stage are unaffected by how long remote reasoning takes.
+    private func scheduleRemoteReplyEnrichment(for turn: ConversationTurn, sequence: Int, turnStartTime: Date) {
+        guard let remoteReplyGenerator else { return }
+        guard !turn.suggestedReplies.isEmpty else { return }
+        guard sequence >= highestDisplayedTurnSequence else {
+            DiagnosticTrace.log("REPLIES_REMOTE_ENRICH", "skip turnID=\(turn.id) reason=alreadyStale")
+            return
+        }
+        DiagnosticTrace.log("REPLIES_REMOTE_ENRICH", "scheduled turnID=\(turn.id) sequence=\(sequence)")
+        let task = Task { [weak self] in
+            guard let self else { return }
+            await self.enhanceRepliesRemotely(
+                for: turn,
+                sequence: sequence,
+                turnStartTime: turnStartTime,
+                generator: remoteReplyGenerator
+            )
+        }
+        turnTasks.append(task)
+    }
+
+    /// Runs the injected remote reply generator for one turn and — only if
+    /// that turn is *still* the newest displayed when the answer lands —
+    /// replaces its suggested replies on G2. Every failure mode (the generator
+    /// declining because there is nothing to personalise with, a timeout,
+    /// cancellation by a newer utterance, an answer it rejects, unparseable or
+    /// oversized output, a transport error) silently leaves the immediate
+    /// local replies exactly as they already are on the glasses. Never awaits
+    /// the transcriber, the translator, or any other turn.
+    private func enhanceRepliesRemotely(
+        for turn: ConversationTurn,
+        sequence: Int,
+        turnStartTime: Date,
+        generator: SuggestedReplyGenerating
+    ) async {
+        let turnID = turn.id
+        guard !Task.isCancelled else { return }
+
+        // The same bounded, recent-history context the local phase builds —
+        // read fresh, excluding this turn by id. Windowed to the last 4 turns
+        // (recency-weighted — trimmed from 6 after physical testing showed
+        // replies over-anchoring on an early turn). Any personalisation /
+        // memory retrieval is entirely the injected `generator`'s own
+        // business, added by whatever decorator the composition root wrapped
+        // it in; the engine passes no memory of its own and never sees a raw
+        // record.
+        let historyTurns = Array(agentContextStore.session.turns.filter { $0.id != turnID }.suffix(4))
+        let context = SuggestedReplyContext(
+            recentTurns: historyTurns,
+            contextItems: agentContextStore.session.contextItems
+        )
+
+        let startedAt = Date()
+        DiagnosticTrace.log(
+            "REPLIES_REMOTE_ENRICH",
+            "request turnID=\(turnID) mode=\(effectiveDisplayProfile.rawValue) currentTurnPresent=yes historyTurns=\(historyTurns.count) contextItems=\(context.contextItems.count)"
+        )
+
+        let remoteReplies: [SuggestedReply]
+        do {
+            remoteReplies = try await remoteRepliesWithTimeout(for: turn, context: context, generator: generator)
+        } catch is CancellationError {
+            // Session teardown (the only source of cancellation here) — the
+            // held entry is cleared wholesale by teardown; do not force a
+            // local display into a session that is ending.
+            DiagnosticTrace.log("REPLIES_REMOTE_ENRICH", "cancelled turnID=\(turnID)")
+            return
+        } catch is RemoteRepliesTimeoutError {
+            DiagnosticTrace.log("REPLIES_REMOTE_ENRICH", "timeout turnID=\(turnID) budget=\(remoteRepliesTimeout)")
+            await remoteReplyEnrichmentConcluded(turnID: turnID, sequence: sequence, reason: "Timeout")
+            return
+        } catch {
+            DiagnosticTrace.log("REPLIES_REMOTE_ENRICH", "failed turnID=\(turnID) reason=\(type(of: error))")
+            await remoteReplyEnrichmentConcluded(turnID: turnID, sequence: sequence, reason: "Failure")
+            return
+        }
+
+        guard !Task.isCancelled else {
+            DiagnosticTrace.log("REPLIES_REMOTE_ENRICH", "cancelledAfterResponse turnID=\(turnID)")
+            return
+        }
+
+        // Final engine choke point — drop-empty and cap to what the active
+        // G2 layout shows (Conversation is glanceable: 2 primary
+        // suggestions, both visible without a swipe; Meeting: up to 3
+        // swipeable). Independent of what the remote generator returned.
+        let replyCountCap = effectiveDisplayProfile == .meeting ? 3 : 2
+        let capped = Array(
+            remoteReplies
+                .filter { !$0.originalLanguageText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+                .prefix(replyCountCap)
+        )
+        guard !capped.isEmpty else {
+            DiagnosticTrace.log("REPLIES_REMOTE_ENRICH", "emptyAfterCap turnID=\(turnID)")
+            await remoteReplyEnrichmentConcluded(turnID: turnID, sequence: sequence, reason: "EmptyResult")
+            return
+        }
+
+        // Stale-turn protection — the SAME comparison the translation stage
+        // and the local-reply stage use. A newer turn that has already
+        // displayed wins; this remote result is discarded, never written
+        // over it. (`pruneReplyPresentationsOlderThan(_:)` will already have
+        // dropped the held entry too.)
+        guard sequence >= highestDisplayedTurnSequence else {
+            DiagnosticTrace.log("REPLIES_REMOTE_ENRICH", "stale turnID=\(turnID) sequence=\(sequence) highestDisplayed=\(highestDisplayedTurnSequence) — discarded")
+            return
+        }
+
+        var enrichedTurn = turn
+        enrichedTurn.suggestedReplies = capped.enumerated().map { index, reply in
+            SuggestedReply(
+                originalLanguageText: reply.originalLanguageText,
+                ukrainianText: reply.ukrainianText,
+                ordering: index
+            )
+        }
+        agentContextStore.updateTurn(enrichedTurn)
+        let now = Date()
+        DiagnosticTrace.log(
+            "REPLIES_REMOTE_ENRICH",
+            "applied turnID=\(turnID) count=\(enrichedTurn.suggestedReplies.count) remoteMs=\(Int(now.timeIntervalSince(startedAt) * 1000)) sinceUtteranceMs=\(Int(now.timeIntervalSince(turnStartTime) * 1000))"
+        )
+
+        // Persist the improved replies to Glasses Chat history — best-effort,
+        // never awaited, no network, same as the local phase.
+        if let glassesChatProvider {
+            let repliesForChat = enrichedTurn.suggestedReplies
+            let originalTextForChat = enrichedTurn.originalText
+            Task {
+                do {
+                    _ = try await glassesChatProvider.appendReplies(originalText: originalTextForChat, replies: repliesForChat)
+                    DiagnosticTrace.log("GLASSES_CHAT_TRACE", "APPEND_REPLIES_DONE turnID=\(turnID) source=remote")
+                } catch {
+                    DiagnosticTrace.log("GLASSES_CHAT_TRACE", "APPEND_REPLIES_FAILED turnID=\(turnID) source=remote error=\(error)")
+                }
+            }
+        }
+
+        // Hand the enriched turn to the presentation gate. It becomes the
+        // preferred source for this turn from now on: if the held local
+        // reply was never shown the user sees only this; if the grace
+        // window already elapsed and the local fallback is on screen, this
+        // replaces it (`action=replaceFallback`). Stale / follow-live /
+        // browsing rules all live in `presentReplyRegion(turnID:)`.
+        if replyPresentationByTurn[turnID] != nil {
+            replyPresentationByTurn[turnID]?.remoteTurn = enrichedTurn
+        } else {
+            // Defensive: the held entry was pruned (a newer turn displayed)
+            // between the stale guard above and here. Recreate it only to
+            // carry the remote result through the same stale-safe path —
+            // `presentReplyRegion` will re-check the sequence and skip.
+            replyPresentationByTurn[turnID] = ReplyPresentationState(
+                sequence: sequence, turnStartTime: turnStartTime,
+                isMeeting: effectiveDisplayProfile == .meeting,
+                localTurn: enrichedTurn, remoteTurn: enrichedTurn, graceElapsed: true
+            )
+        }
+        await presentReplyRegion(turnID: turnID)
+    }
+
+    /// Remote enrichment for `turnID` ended without a usable result (timed
+    /// out, failed, or came back empty). If remote never displayed, stop
+    /// waiting on the grace window and show the held local fallback now —
+    /// so an offline / no-personalisation turn gets its local replies with
+    /// no artificial delay.
+    private func remoteReplyEnrichmentConcluded(turnID: ConversationTurn.ID, sequence: Int, reason: String) async {
+        guard var state = replyPresentationByTurn[turnID], state.sequence == sequence else { return }
+        guard state.remoteTurn == nil else { return }
+        if !state.graceElapsed {
+            state.graceElapsed = true
+            replyPresentationByTurn[turnID] = state
+        }
+        DiagnosticTrace.log("REPLIES_PRESENTATION", "turnSequence=\(sequence) source=local action=displayAfterRemote\(reason)")
+        await presentReplyRegion(turnID: turnID)
+    }
+
+    struct RemoteRepliesTimeoutError: Error, CustomStringConvertible, Equatable {
+        var description: String { "remote reply enrichment timed out" }
+    }
+
+    /// Same race pattern as `generateRepliesWithTimeout`, for the remote
+    /// enrichment generator, with its own shorter bound (`remoteRepliesTimeout`).
+    private func remoteRepliesWithTimeout(
+        for turn: ConversationTurn,
+        context: SuggestedReplyContext,
+        generator: SuggestedReplyGenerating
+    ) async throws -> [SuggestedReply] {
+        let timeout = self.remoteRepliesTimeout
+        return try await withThrowingTaskGroup(of: [SuggestedReply].self) { group in
+            group.addTask { try await generator.generateReplies(for: turn, context: context) }
+            group.addTask {
+                try await Task.sleep(for: timeout)
+                throw RemoteRepliesTimeoutError()
+            }
+            defer { group.cancelAll() }
+            return try await group.next()!
+        }
     }
 
     /// Bounds `translator.translateToUkrainian(_:from:)` for THIS caller —
@@ -2398,5 +2858,14 @@ final class AIConversationEngine {
 
     struct RepliesTimeoutError: Error, CustomStringConvertible, Equatable {
         var description: String { "suggested-reply generation timed out" }
+    }
+}
+
+private extension Duration {
+    /// Whole milliseconds — for content-free presentation-timing diagnostics
+    /// only (never a control-flow value).
+    var milliseconds: Int64 {
+        let (seconds, attoseconds) = components
+        return seconds * 1_000 + attoseconds / 1_000_000_000_000_000
     }
 }

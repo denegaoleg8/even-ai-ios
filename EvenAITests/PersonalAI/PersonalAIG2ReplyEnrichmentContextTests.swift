@@ -184,7 +184,7 @@ struct PersonalAIG2ReplyEnrichmentContextTests {
 
     // MARK: profile behaviour
 
-    @Test("Conversation profile → concise 1-to-1 guidance; Meeting profile → professional / follow-up guidance")
+    @Test("profile guidance in the block scopes the notes to wording-only for both profiles, and names the setting")
     func profileGuidance() async throws {
         let store = InMemoryPersonalMemoryStore()
         _ = await MemoryCommandProcessor().process(message: "Remember I manage the EvenAI project and care most about the suggested replies feature.", conversationID: UUID(), messageID: UUID(), store: store)
@@ -194,16 +194,17 @@ struct PersonalAIG2ReplyEnrichmentContextTests {
         _ = try await decorator(store: store, base: convBase, profile: .conversation)
             .generateReplies(for: turn(query), context: SuggestedReplyContext())
         let conv = try #require(await blockPassed(to: convBase))
-        #expect(conv.contains("one-to-one"))
-        #expect(conv.localizedCaseInsensitiveContains("2–3 concise"))
+        #expect(conv.contains("one-to-one conversation"))
+        #expect(conv.contains("never change which topic to reply about"))     // Problem 2: memory ≠ topic
 
         let meetBase = FakeSuggestedReplyGenerator(defaultReplies: replies)
         _ = try await decorator(store: store, base: meetBase, profile: .meeting)
             .generateReplies(for: turn(query), context: SuggestedReplyContext())
         let meet = try #require(await blockPassed(to: meetBase))
-        #expect(meet.localizedCaseInsensitiveContains("meeting"))
-        #expect(meet.localizedCaseInsensitiveContains("professional"))
-        #expect(meet.localizedCaseInsensitiveContains("follow-up"))
+        #expect(meet.localizedCaseInsensitiveContains("meeting or group discussion"))
+        #expect(meet.contains("never change which topic to reply about"))
+        // reply count / length / format rules live in the generator's instruction, not the block
+        #expect(meet.localizedCaseInsensitiveContains("2–3 concise") == false)
     }
 
     @Test("no memory at all → no block, base replies exactly as today")

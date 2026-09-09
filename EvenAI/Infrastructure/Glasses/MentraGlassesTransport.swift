@@ -784,6 +784,30 @@ enum GlassesTextPaginator {
     /// incremental than a few large jumps.
     static let defaultMaxCharactersPerPage = 140
 
+    /// The longest a single suggested reply's *source-language* text may be
+    /// and still let TWO of them — numbered, under a compact
+    /// `UA: <translation>` line — fit on one un-paginated G2 page, so the
+    /// primary suggestions are glanceable without a swipe. Derived from
+    /// `defaultMaxCharactersPerPage`, not a fresh magic number: the page
+    /// budget, less a generous reservation for the compact header line plus
+    /// the `"1. "` / `"2. "` numbering and line breaks, split between the
+    /// two replies. Physical G2 testing of remote Personal AI replies
+    /// showed full-sentence ("phone-sized") suggestions paginating across
+    /// several swipe pages — this is the budget the reply prompt targets
+    /// and the renderer enforces. Ukrainian glosses (shown on the
+    /// swipe-away meanings page, not the primary one) are allowed a little
+    /// more via `suggestedReplyUkrainianCharacterBudget`.
+    static let suggestedReplyCharacterBudget: Int = {
+        let reservedForCompactHeaderAndNumbering = 64
+        return max(20, (defaultMaxCharactersPerPage - reservedForCompactHeaderAndNumbering) / 2)
+    }()
+
+    /// Companion of `suggestedReplyCharacterBudget` for the Ukrainian gloss
+    /// — Ukrainian text runs perceptibly longer than EN/DE/PL for the same
+    /// meaning, and the gloss is shown on the secondary (swipe) page where
+    /// one reply owns the whole width, so it gets a wider allowance.
+    static let suggestedReplyUkrainianCharacterBudget = suggestedReplyCharacterBudget + 14
+
     /// How many trailing words of the previous page are repeated at the
     /// start of the next one — a software approximation of continuity in
     /// place of real scrolling: re-showing a little of what was just read

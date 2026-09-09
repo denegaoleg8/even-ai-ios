@@ -25,6 +25,13 @@ struct AIConversationEngineG2DisplayTests {
         "\(originalText)\n\nUA: \(translation)"
     }
 
+    /// Process-isolated `UserDefaults` so the display profile this suite
+    /// relies on (`.conversation`, the default) can never be perturbed by a
+    /// `.meeting` value another test left in `UserDefaults.standard`.
+    private static func freshDefaults() -> UserDefaults {
+        UserDefaults(suiteName: "AIConversationEngineG2DisplayTests.\(UUID().uuidString)")!
+    }
+
     @Test("the translation is displayed immediately, without waiting for reply generation")
     func translationAppearsImmediately() async throws {
         // Never released — if the translation depended on this
@@ -36,7 +43,8 @@ struct AIConversationEngineG2DisplayTests {
             transcriber: ScriptedContinuousTranscriber(finals: ["Guten Tag"]),
             translator: ScriptedLanguageTranslator(languageCodes: ["Guten Tag": "de"], translation: "Добрий день"),
             agentContextStore: AgentContextStore(),
-            replyGenerator: generator
+            replyGenerator: generator,
+            defaults: Self.freshDefaults()
         )
 
         await service.start()
@@ -55,7 +63,8 @@ struct AIConversationEngineG2DisplayTests {
             transcriber: ScriptedContinuousTranscriber(finals: ["Guten Tag"]),
             translator: ScriptedLanguageTranslator(languageCodes: ["Guten Tag": "de"], translation: "Добрий день"),
             agentContextStore: AgentContextStore(),
-            replyGenerator: generator
+            replyGenerator: generator,
+            defaults: Self.freshDefaults()
         )
 
         await service.start()
@@ -71,11 +80,11 @@ struct AIConversationEngineG2DisplayTests {
             ukrainianTranslation: "Добрий день",
             suggestedReplies: replies
         )
-        // Unified pages(for:) — the reply update carries the SAME header
-        // as the first call, with the reply section added below it. See
-        // AIConversationEngine.generateSuggestedReplies(for:)'s doc
-        // comment for the physical bug this fixes (the translation used
-        // to visibly disappear when replies arrived).
+        // Same pages(for:) the renderer produces — one page here, header +
+        // the single reply, so the translation the user was reading is
+        // never removed by the reply update (see
+        // AIConversationEngine.generateSuggestedReplies's doc comment for
+        // the physical bug this fixes).
         #expect(calls[1] == GlassesPresentationLayer.pages(for: expectedTurn))
         #expect(calls[1].allSatisfy { $0.contains("Guten Tag") && $0.contains("Добрий день") })
     }
@@ -90,22 +99,23 @@ struct AIConversationEngineG2DisplayTests {
             transcriber: ScriptedContinuousTranscriber(finals: ["Guten Tag"]),
             translator: ScriptedLanguageTranslator(languageCodes: ["Guten Tag": "de"], translation: "Добрий день"),
             agentContextStore: AgentContextStore(),
-            replyGenerator: generator
+            replyGenerator: generator,
+            defaults: Self.freshDefaults()
         )
 
         await service.start()
         try? await Task.sleep(for: Self.propagationDelay)
 
         let calls = await spy.displayedPageSets
-        // Exactly two calls total: header-only, then header+reply pages —
-        // never a third call. With two replies, the second call is TWO
-        // pages (one per reply — see GlassesPresentationLayer's doc
-        // comment), each still carrying the header.
+        // Exactly two calls total: header-only, then the glanceable reply
+        // set — never a third call. With two short replies the reply set is
+        // a PRIMARY page (both suggestions, numbered, under the header) plus
+        // one MEANINGS page (each with its Ukrainian gloss).
         #expect(calls.count == 2)
         #expect(calls[1].count == 2)
-        #expect(calls[1][0].contains("Sure"))
-        #expect(calls[1][1].contains("Thursday"))
-        #expect(calls[1].allSatisfy { $0.contains("Guten Tag") && $0.contains("Добрий день") })
+        #expect(calls[1][0].contains("1. Sure") && calls[1][0].contains("2. Thursday"))   // both on the primary page
+        #expect(calls[1][0].contains("Guten Tag") && calls[1][0].contains("UA: Добрий день"))
+        #expect(calls[1][1].contains("UA: Так") && calls[1][1].contains("UA: Четвер"))     // glosses on the meanings page
     }
 
     @Test("newest finalized turn always becomes the active G2 content — a stale, late-arriving reply never overwrites it")
@@ -124,7 +134,8 @@ struct AIConversationEngineG2DisplayTests {
                 translation: "переклад"
             ),
             agentContextStore: store,
-            replyGenerator: generator
+            replyGenerator: generator,
+            defaults: Self.freshDefaults()
         )
 
         await service.start()
@@ -163,7 +174,8 @@ struct AIConversationEngineG2DisplayTests {
                 translation: "переклад"
             ),
             agentContextStore: store,
-            replyGenerator: generator
+            replyGenerator: generator,
+            defaults: Self.freshDefaults()
         )
 
         await service.start()
@@ -205,7 +217,8 @@ struct AIConversationEngineG2DisplayTests {
             transcriber: ScriptedContinuousTranscriber(finals: ["Guten Tag"]),
             translator: ScriptedLanguageTranslator(languageCodes: ["Guten Tag": "de"], translation: "Добрий день"),
             agentContextStore: AgentContextStore(),
-            replyGenerator: generator
+            replyGenerator: generator,
+            defaults: Self.freshDefaults()
         )
 
         await service.start()
@@ -223,7 +236,8 @@ struct AIConversationEngineG2DisplayTests {
             transcriber: ScriptedContinuousTranscriber(finals: ["привіт, як справи"]),
             translator: ScriptedLanguageTranslator(languageCodes: ["привіт, як справи": "uk"]),
             agentContextStore: AgentContextStore(),
-            replyGenerator: generator
+            replyGenerator: generator,
+            defaults: Self.freshDefaults()
         )
 
         await service.start()
@@ -243,7 +257,8 @@ struct AIConversationEngineG2DisplayTests {
             transcriber: ScriptedContinuousTranscriber(finals: ["Guten Tag"]),
             translator: ScriptedLanguageTranslator(languageCodes: ["Guten Tag": "de"], translation: "Добрий день"),
             agentContextStore: AgentContextStore(),
-            replyGenerator: generator
+            replyGenerator: generator,
+            defaults: Self.freshDefaults()
         )
 
         await service.start()
@@ -291,7 +306,8 @@ struct AIConversationEngineG2DisplayTests {
                 translation: "переклад"
             ),
             agentContextStore: store,
-            replyGenerator: generator
+            replyGenerator: generator,
+            defaults: Self.freshDefaults()
         )
 
         await service.start()
@@ -348,7 +364,8 @@ struct AIConversationEngineG2DisplayTests {
                 languageCodes: ["first phrase": "en", "second phrase": "en"],
                 translation: "переклад"
             ),
-            replyGenerator: generator
+            replyGenerator: generator,
+            defaults: Self.freshDefaults()
         )
 
         await service.start()
@@ -382,7 +399,8 @@ struct AIConversationEngineG2DisplayTests {
             transcriber: ScriptedContinuousTranscriber(finals: ["How are you?"]),
             translator: ScriptedLanguageTranslator(languageCodes: ["How are you?": "en"], translation: "Як ти?"),
             agentContextStore: AgentContextStore(),
-            replyGenerator: generator
+            replyGenerator: generator,
+            defaults: Self.freshDefaults()
         )
 
         await service.start()
@@ -391,10 +409,10 @@ struct AIConversationEngineG2DisplayTests {
         let calls = await spy.displayedPageSets
         #expect(calls.count == 2)
         let replyPages = calls[1]
-        #expect(replyPages.count == 2) // one page per reply — never packed together
-        for page in replyPages {
-            #expect(page.contains("How are you?"))
-            #expect(page.contains("Як ти?"))
-        }
+        #expect(replyPages.count == 2) // glanceable primary page + meanings page
+        // both suggestions are on the auto-shown primary page — no swipe to read them
+        #expect(replyPages[0].contains("1. I'm good, thank you."))
+        #expect(replyPages[0].contains("2. Pretty well. How about you?"))
+        #expect(replyPages[0].contains("How are you?") && replyPages[0].contains("UA: Як ти?"))
     }
 }

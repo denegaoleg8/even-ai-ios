@@ -27,6 +27,13 @@ struct SuggestedReplyContext: Equatable, Sendable {
     /// already contains, wrapped only with reply-framing guidance. A generator
     /// that does not build a prompt (the rule-based `LightweightLocalReplyGenerator`)
     /// simply ignores it.
+    ///
+    /// Consumers today: `FoundationModelsReplyGenerator` (on-device, folds it
+    /// into its prompt) and — on the DEBUG remote physical-test path only —
+    /// `PersonalAIModelReplyGenerator`, which forwards it as `systemPromptText`
+    /// to the same provider-independent Personal AI router Personal AI Chat
+    /// uses and *requires* it (a `nil` block means "do not issue a remote
+    /// request", the G2 honouring of `memoryEnabled == false`).
     var personalAIContext: String?
 
     init(

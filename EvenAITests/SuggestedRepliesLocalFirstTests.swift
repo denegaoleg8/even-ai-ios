@@ -55,10 +55,15 @@ struct SuggestedRepliesLocalFirstTests {
         try? await Task.sleep(for: Self.propagationDelay)
 
         let displayed = await spy.displayedPageSets
-        #expect(displayed.count == 2) // translation-only, then translation+reply
-        #expect(displayed.last?.first?.contains("Yes, I'd love to.") == true)
-        #expect(displayed.last?.first?.contains("Так, із задоволенням.") == true)
-        #expect(displayed.last?.first?.contains("Ти хочеш піти з нами завтра?") == true) // header never disappears
+        #expect(displayed.count == 2) // translation-only, then the glanceable reply set
+        let replySet = try #require(displayed.last)
+        // both suggestions on the auto-shown primary page, under the still-visible header
+        #expect(replySet.first?.contains("1. Yes, I'd love to.") == true)
+        #expect(replySet.first?.contains("2. What time?") == true)
+        #expect(replySet.first?.contains("Ти хочеш піти з нами завтра?") == true) // header never disappears
+        // Ukrainian glosses are one swipe away on the meanings page
+        #expect(replySet.last?.contains("UA: Так, із задоволенням.") == true)
+        #expect(replySet.last?.contains("UA: О котрій?") == true)
     }
 
     // MARK: - Meeting Mode

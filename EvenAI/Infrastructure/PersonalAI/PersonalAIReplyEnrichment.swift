@@ -183,7 +183,10 @@ struct PersonalAIReplyEnrichmentConfig: Sendable, Equatable {
         contextTokenBudget: 700,
         enrichmentTimeout: .seconds(4),
         surface: .g2Replies,
-        maxRecentConversationLines: 4
+        // Trimmed 4 → 3: physical testing showed replies over-anchoring on
+        // an early turn. Three lines is enough to resolve a back-reference
+        // ("what time?"); more just keeps a stale topic alive.
+        maxRecentConversationLines: 3
     )
 }
 
@@ -201,7 +204,7 @@ enum PersonalAIReplyContextRenderer {
         else { return "" }
 
         return [
-            "Context about the person you are drafting replies for — use it so the replies sound like something they would actually say. Never mention that you know any of this.",
+            "Private notes about the person you are drafting replies for. Use them ONLY to word a reply so it sounds like something they would actually say — never to decide which topic to reply about. Never mention that you know any of this.",
             context.systemPromptText,
             profileGuidance(for: profile),
         ]
@@ -212,13 +215,15 @@ enum PersonalAIReplyContextRenderer {
     /// Phase 3 does not redesign `ConversationProfile`. `.auto` uses the
     /// conversation guidance (its more common resolution); a later slice may
     /// pass the engine's `effectiveDisplayProfile` if physical testing shows
-    /// it matters.
+    /// it matters. Kept deliberately thin — the reply count / length / format
+    /// rules live in `PersonalAIModelReplyGenerator.instruction`; this line
+    /// only reinforces that the notes above are for wording, not topic.
     static func profileGuidance(for profile: ConversationProfile) -> String {
         switch profile {
         case .meeting:
-            return "Setting: a meeting or group conversation. Prefer concise, professional replies and useful follow-up questions; keep every one short enough to read at a glance on a small display."
+            return "Setting: a meeting or group discussion. The notes above are only a way to word a reply naturally — they never change which topic to reply about."
         case .conversation, .auto:
-            return "Setting: a one-to-one conversation. Give 2–3 concise, natural replies in the speaker's language, personalised to the context above — no generic filler."
+            return "Setting: a one-to-one conversation. The notes above are only a way to word a reply naturally — they never change which topic to reply about."
         }
     }
 }

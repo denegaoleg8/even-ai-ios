@@ -50,7 +50,7 @@ struct GlassesPresentationLayerMeetingModeTests {
         #expect(pages.first == "Hallo\n\nUA: Привіт")
     }
 
-    @Test("with replies: reply pages ARE present, appended after the header — reachable, not suppressed")
+    @Test("with replies: reply pages ARE present, appended after the header — reachable, glanceable, not suppressed")
     func replyPagesArePresentAfterHeader() {
         let t = turn(
             originalText: "Wie geht es dir?",
@@ -61,14 +61,16 @@ struct GlassesPresentationLayerMeetingModeTests {
             ]
         )
         let pages = GlassesPresentationLayer.meetingPages(for: t)
-        #expect(pages.count == 3) // header + 2 reply pages
-        #expect(pages[0] == "Wie geht es dir?\n\nUA: Як справи?")
-        #expect(pages[1].contains("Reply 1:") && pages[1].contains("Gut, danke") && pages[1].contains("UA: Добре, дякую"))
-        #expect(pages[2].contains("Reply 2:") && pages[2].contains("Nicht so gut"))
-        // Every page still carries the header — same invariant Standard
-        // Mode's pages(for:) guarantees, for the same reason (a swipe
-        // must never lose the translation).
-        #expect(pages.allSatisfy { $0.contains("Wie geht es dir?") && $0.contains("UA: Як справи?") })
+        #expect(pages.count == 3) // full header page + 2 reply pages
+        #expect(pages[0] == "Wie geht es dir?\n\nUA: Як справи?")   // page 0 keeps the FULL header
+        #expect(pages[1] == "UA: Як справи?\n\nGut, danke\nUA: Добре, дякую")
+        #expect(pages[2] == "UA: Як справи?\n\nNicht so gut\nUA: Не дуже добре")
+        #expect(pages[1].count <= GlassesTextPaginator.defaultMaxCharactersPerPage)
+        // The translation is still on every page — a swipe never loses it —
+        // but the reply pages use the compact line so a short professional
+        // reply is glanceable instead of paginating.
+        #expect(pages.allSatisfy { $0.contains("UA: Як справи?") })
+        #expect(pages.dropFirst().allSatisfy { !$0.contains("Wie geht es dir?") })
     }
 
     @Test("at most 3 reply pages, same cap as Standard Mode")

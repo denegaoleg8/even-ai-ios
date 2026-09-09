@@ -299,16 +299,18 @@ struct GlassesPaginationStateTests {
             ]
         )
         let pages = GlassesPresentationLayer.pages(for: turn)
-        #expect(pages.count == 2) // one page per reply, header on both
+        #expect(pages.count == 2) // glanceable primary page + meanings page
 
         var state = GlassesPaginationState()
         state.start(withPages: pages)
 
         #expect(state.currentPage == pages[0])
-        #expect(state.currentPage?.contains("Guten Tag") == true)
+        #expect(state.currentPage?.contains("Guten Tag") == true)       // primary page keeps the header
+        #expect(state.currentPage?.contains("1. Hi") == true)           // both suggestions on the primary page
+        #expect(state.currentPage?.contains("2. Hello there") == true)
         #expect(state.advance() == pages[1])
         #expect(state.currentPage == pages[1])
-        #expect(state.currentPage?.contains("Guten Tag") == true) // header survives the swipe
+        #expect(state.currentPage?.contains("UA: Привіт") == true)      // meanings page: source + gloss
         #expect(state.advance() == nil) // clamped at the last page
         #expect(state.retreat() == pages[0])
     }

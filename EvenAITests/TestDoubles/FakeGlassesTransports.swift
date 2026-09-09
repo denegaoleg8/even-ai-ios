@@ -177,6 +177,91 @@ actor DisplayFailingGlassesTransport: GlassesTransport {
     }
 }
 
+/// A `GlassesTransport` that faithfully models the REAL G2 navigation
+/// boundary — the part `SpyGlassesTransport` skips. It drives the same
+/// `GlassesPaginationState` `MentraGlassesTransport` uses, so:
+///
+/// - `displayPages(_:)` sends only **page 0** to the "lens" and keeps the
+///   rest as swipe-reachable pagination (exactly `performDisplay`);
+/// - `swipeDown()` / `swipeUp()` call `pagination.advance()` / `.retreat()`
+///   and, when the page actually moves, push the new page to the lens AND
+///   broadcast `.pageChanged(index:)` through `navigationEvents()` — the
+///   exact sequence `MentraGlassesTransport.didReceive(event:)` performs;
+/// - `lensHistory` is the ordered list of strings that were actually shown
+///   on the physical display (one per `displayPages` call + one per swipe
+///   that moved), and `currentLensText` is what is on the lens right now.
+///
+/// This lets a test assert "after one swipe-down the Ukrainian gloss page
+/// is physically on the lens" against the true page-payload → pagination →
+/// swipe → lens path, not just "the gloss string exists somewhere in the
+/// page-set array".
+actor PaginatingGlassesTransportProbe: GlassesTransport {
+    private(set) var displayedPageSets: [[String]] = []
+    private(set) var lensHistory: [String] = []
+    private(set) var microphoneEnabledCalls: [Bool] = []
+    private var pagination = GlassesPaginationState()
+    private var navigationContinuations: [UUID: AsyncStream<GlassesNavigationEvent>.Continuation] = [:]
+    private var pcmContinuations: [UUID: AsyncStream<Data>.Continuation] = [:]
+
+    var currentLensText: String? { pagination.currentPage }
+    var currentPageIndex: Int { pagination.currentIndex }
+    var currentPageCount: Int { pagination.pages.count }
+
+    func connectionStateUpdates() async -> AsyncStream<GlassesTransportState> {
+        AsyncStream { $0.yield(.connected) }
+    }
+    func connect() async throws {}
+    func disconnect() async {}
+    func sendText(_ text: String) async throws {}
+
+    func displayPages(_ pages: [String]) async throws {
+        displayedPageSets.append(pages)
+        pagination.start(withPages: pages)
+        if let page = pagination.currentPage { lensHistory.append(page) }
+    }
+
+    /// One physical swipe-down on the G2 touchpad.
+    func swipeDown() {
+        guard let next = pagination.advance() else { return }
+        lensHistory.append(next)
+        broadcastNavigation(.pageChanged(index: pagination.currentIndex))
+    }
+
+    /// One physical swipe-up on the G2 touchpad.
+    func swipeUp() {
+        guard let previous = pagination.retreat() else { return }
+        lensHistory.append(previous)
+        broadcastNavigation(.pageChanged(index: pagination.currentIndex))
+    }
+
+    func microphonePCMUpdates() async -> AsyncStream<Data> {
+        AsyncStream { continuation in
+            let id = UUID()
+            pcmContinuations[id] = continuation
+            continuation.onTermination = { [weak self] _ in Task { await self?.removePCM(id) } }
+        }
+    }
+    private func removePCM(_ id: UUID) { pcmContinuations.removeValue(forKey: id) }
+
+    func setMicrophoneEnabled(_ enabled: Bool) async throws { microphoneEnabledCalls.append(enabled) }
+    func setPreferredAudioSource(_ source: AudioSource) async {}
+
+    func navigationEvents() async -> AsyncStream<GlassesNavigationEvent> {
+        AsyncStream { continuation in
+            let id = UUID()
+            navigationContinuations[id] = continuation
+            continuation.onTermination = { [weak self] _ in Task { await self?.removeNav(id) } }
+        }
+    }
+    private func removeNav(_ id: UUID) { navigationContinuations.removeValue(forKey: id) }
+
+    func simulateNavigation(_ event: GlassesNavigationEvent) { broadcastNavigation(event) }
+
+    private func broadcastNavigation(_ event: GlassesNavigationEvent) {
+        for continuation in navigationContinuations.values { continuation.yield(event) }
+    }
+}
+
 /// Like `SpyGlassesTransport`, but its connection state can be changed
 /// after the fact via `simulateConnectionChange(_:)` — used by
 /// `AIConversationEngineTests` to verify the service stops itself when

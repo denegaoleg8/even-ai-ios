@@ -49,13 +49,35 @@ enum GlassesPresentationLayer {
     /// `AIConversationEngine`'s turn/display state model), not a
     /// placeholder needing special-casing here.
     ///
-    /// With replies present, the result is one page PER reply (capped at
-    /// 3, sorted by `ordering`, empty-text replies dropped and the rest
-    /// renumbered contiguously) — never multiple replies packed onto one
-    /// page — because the product requirement is "swiping moves to the
-    /// next reply," which only holds if each reply is its own page. Each
-    /// such page repeats the full header, so the header is never the
-    /// thing a swipe navigates away from.
+    /// ## Glanceable Conversation-mode reply layout
+    ///
+    /// Physical G2 testing of remote Personal AI replies found full-sentence
+    /// suggestions spilling across several swipe pages — you had to page
+    /// through to read one suggestion. Conversation mode is a glanceable
+    /// surface, so with replies present this now produces:
+    ///
+    /// - **one PRIMARY page** carrying up to **2** suggestions as short,
+    ///   numbered *source-language* lines under the translation header
+    ///   (the full `original + UA:` header when it fits the page budget,
+    ///   else a compact `UA: <translation>` line so the two replies still
+    ///   fit un-paginated) — this is what auto-displays, and both primary
+    ///   suggestions are readable without a swipe;
+    /// - **one MEANINGS page** after it (swipe-away) pairing each of those
+    ///   replies with its Ukrainian gloss, for a quick meaning check;
+    /// - a **legacy fallback** to the old one-bilingual-reply-per-page
+    ///   layout only when even the compact header plus two short replies
+    ///   cannot fit (a very long translation) — still never truncating.
+    ///
+    /// The `.prefix(2)` cap here is the final display choke point: however
+    /// many replies a generator produced, Conversation mode shows two.
+    /// Reply text is expected to already be glasses-sized
+    /// (`GlassesTextPaginator.suggestedReplyCharacterBudget`, enforced by
+    /// the reply prompt and `PersonalAIModelReplyGenerator`); an
+    /// over-budget reply that slips through is not silently trimmed — it
+    /// falls to the paginating legacy path.
+    ///
+    /// With no replies, the result is the single-page (or, for a very long
+    /// phrase/translation, multi-page) header alone — unchanged.
     static func pages(
         for turn: ConversationTurn,
         maxCharactersPerPage: Int = GlassesTextPaginator.defaultMaxCharactersPerPage
@@ -67,27 +89,86 @@ enum GlassesPresentationLayer {
         }
 
         let header = conversationHeader(originalText: turn.originalText, translation: translation)
-        let validReplies = turn.suggestedReplies
-            .sorted { $0.ordering < $1.ordering }
-            .prefix(3)
-            .filter { !$0.originalLanguageText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        let validReplies = Array(
+            turn.suggestedReplies
+                .sorted { $0.ordering < $1.ordering }
+                .filter { !$0.originalLanguageText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+                .prefix(2)
+        )
 
         guard !validReplies.isEmpty else {
             return GlassesTextPaginator.pages(for: header, maxCharactersPerPage: maxCharactersPerPage)
         }
 
-        return validReplies.enumerated().flatMap { index, reply -> [String] in
-            let replyBlock = "Reply \(index + 1):\n\(reply.originalLanguageText)\nUA: \(reply.ukrainianText)"
-            let combined = header + "\n\n" + replyBlock
+        // A single reply: one bilingual page, header + reply, no numbering
+        // — same shape as before minus the "Reply 1:" label.
+        if validReplies.count == 1, let only = validReplies.first {
+            let block = "\(only.originalLanguageText)\nUA: \(only.ukrainianText)"
+            let combined = header + "\n\n" + block
             guard combined.count > maxCharactersPerPage else { return [combined] }
-            // Rare overflow (a reply too long, alongside the header, to
-            // fit in one page) — degrade to GlassesTextPaginator's normal
-            // multi-page split rather than silently truncating. No
-            // overlap-word repetition here (that feature is meant for
-            // continuous prose being read top-to-bottom, not a
-            // header+reply block); the header only survives onto the
-            // first of these overflow pages, which is an accepted, rare
-            // degradation, not a regression from the previous behavior.
+            return GlassesTextPaginator.pages(for: combined, maxCharactersPerPage: maxCharactersPerPage, overlapWordCount: 0)
+        }
+
+        // Two replies. PAGE 0 stays clean and glanceable — the translation
+        // header plus two numbered *source-language* suggestions, nothing
+        // else (physical testing validated this; it must not regress to a
+        // busier layout). The Ukrainian glosses are the immediately-
+        // following page. Falls back to the legacy one-bilingual-reply-per-
+        // page layout only when even a compact `UA:` header plus two short
+        // source lines cannot fit (a very long translation).
+        let compactHeader = "UA: \(translation)"
+        let numberedSource = validReplies.enumerated()
+            .map { "\($0.offset + 1). \($0.element.originalLanguageText)" }
+            .joined(separator: "\n")
+
+        let primary: String
+        if "\(header)\n\n\(numberedSource)".count <= maxCharactersPerPage {
+            primary = "\(header)\n\n\(numberedSource)"
+        } else if "\(compactHeader)\n\n\(numberedSource)".count <= maxCharactersPerPage {
+            primary = "\(compactHeader)\n\n\(numberedSource)"
+        } else {
+            return legacyReplyPages(header: header, validReplies: validReplies, maxCharactersPerPage: maxCharactersPerPage)
+        }
+
+        // The glosses page — the immediately-following swipe page. A clear
+        // "Translations" heading plus the SAME numbering as page 0, so it
+        // reads unmistakably as "the same two replies, now with Ukrainian".
+        let meanings = "Translations\n\n" + validReplies.enumerated()
+            .map { "\($0.offset + 1). \($0.element.originalLanguageText)\nUA: \($0.element.ukrainianText)" }
+            .joined(separator: "\n\n")
+        let meaningsPages = meanings.count <= maxCharactersPerPage
+            ? [meanings]
+            : GlassesTextPaginator.pages(for: meanings, maxCharactersPerPage: maxCharactersPerPage, overlapWordCount: 0)
+
+        return [primary] + meaningsPages
+    }
+
+    /// How many pages of `pages(for:)` / `meetingPages(for:)` output are
+    /// "reply region" — i.e. NOT the trailing history look-back page that
+    /// `conversationPages`/`meetingConversationPages` append. Page indices
+    /// below this are a reply/gloss page for the live turn (`.followLive`
+    /// / `.browsingReplies`); at or above it is history. Needed because the
+    /// glanceable layout no longer emits exactly one page per reply, so the
+    /// engine can't use `turn.suggestedReplies.count` as the boundary.
+    static func replyRegionPageCount(
+        for turn: ConversationTurn,
+        meeting: Bool,
+        maxCharactersPerPage: Int = GlassesTextPaginator.defaultMaxCharactersPerPage
+    ) -> Int {
+        (meeting
+            ? meetingPages(for: turn, maxCharactersPerPage: maxCharactersPerPage)
+            : pages(for: turn, maxCharactersPerPage: maxCharactersPerPage)
+        ).count
+    }
+
+    /// The pre-glanceable-layout reply rendering — one page per reply,
+    /// each `header + reply (source + Ukrainian)`, paginated on overflow
+    /// rather than truncated. Retained only as the fallback for a turn
+    /// whose translation is too long for the compact 2-up primary page.
+    private static func legacyReplyPages(header: String, validReplies: [SuggestedReply], maxCharactersPerPage: Int) -> [String] {
+        validReplies.flatMap { reply -> [String] in
+            let combined = header + "\n\n" + "\(reply.originalLanguageText)\nUA: \(reply.ukrainianText)"
+            guard combined.count > maxCharactersPerPage else { return [combined] }
             return GlassesTextPaginator.pages(for: combined, maxCharactersPerPage: maxCharactersPerPage, overlapWordCount: 0)
         }
     }
@@ -134,6 +215,15 @@ enum GlassesPresentationLayer {
     /// swiping past the header, exactly the "show compact suggested
     /// replies without replacing conversation history" requirement.
     /// `[]` under the same "no translation yet" condition as `pages(for:)`.
+    ///
+    /// Meeting keeps up to **3** replies (professional options / follow-up
+    /// questions worth having a choice of), each on its own swipe page — but
+    /// those pages now carry only the compact `UA: <translation>` line, not
+    /// the full `original + UA:` header, so a short professional reply is
+    /// glanceable on one page instead of paginating. Page 0 is still the
+    /// full, unchanged header. Reply brevity is enforced upstream by the
+    /// Meeting reply prompt / `PersonalAIModelReplyGenerator`; an
+    /// over-budget reply that slips through paginates rather than truncates.
     static func meetingPages(
         for turn: ConversationTurn,
         maxCharactersPerPage: Int = GlassesTextPaginator.defaultMaxCharactersPerPage
@@ -147,7 +237,7 @@ enum GlassesPresentationLayer {
         let headerPages = GlassesTextPaginator.pages(for: header, maxCharactersPerPage: maxCharactersPerPage)
         let validReplies = validSortedReplies(for: turn)
         guard !validReplies.isEmpty else { return headerPages }
-        let replyPages = self.replyPages(header: header, validReplies: validReplies, maxCharactersPerPage: maxCharactersPerPage)
+        let replyPages = self.replyPages(translation: translation, validReplies: validReplies, maxCharactersPerPage: maxCharactersPerPage)
         return headerPages + replyPages
     }
 
@@ -168,25 +258,25 @@ enum GlassesPresentationLayer {
         return result
     }
 
-    /// Shared by both `pages(for:)` and `meetingPages(for:)`: at most 3
-    /// replies, sorted by `ordering`, with empty-text ones dropped —
-    /// see `pages(for:)`'s own doc comment for why this exact rule.
+    /// Meeting Mode's reply set: at most 3, sorted by `ordering`, empty
+    /// dropped BEFORE the cap so an empty reply never costs a slot.
     private static func validSortedReplies(for turn: ConversationTurn) -> [SuggestedReply] {
         Array(
             turn.suggestedReplies
                 .sorted { $0.ordering < $1.ordering }
-                .prefix(3)
                 .filter { !$0.originalLanguageText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+                .prefix(3)
         )
     }
 
-    /// Shared by both `pages(for:)` and `meetingPages(for:)`: one page per
-    /// reply, each still carrying the full header (see `pages(for:)`'s own
-    /// doc comment on why every page repeats it).
-    private static func replyPages(header: String, validReplies: [SuggestedReply], maxCharactersPerPage: Int) -> [String] {
-        validReplies.enumerated().flatMap { index, reply -> [String] in
-            let replyBlock = "Reply \(index + 1):\n\(reply.originalLanguageText)\nUA: \(reply.ukrainianText)"
-            let combined = header + "\n\n" + replyBlock
+    /// Meeting Mode: one swipe page per reply, each carrying the compact
+    /// `UA: <translation>` line (translation stays visible on every page —
+    /// same invariant as before) plus the reply's source text and gloss.
+    /// Paginates on overflow rather than truncating.
+    private static func replyPages(translation: String, validReplies: [SuggestedReply], maxCharactersPerPage: Int) -> [String] {
+        let compactHeader = "UA: \(translation)"
+        return validReplies.flatMap { reply -> [String] in
+            let combined = compactHeader + "\n\n" + "\(reply.originalLanguageText)\nUA: \(reply.ukrainianText)"
             guard combined.count > maxCharactersPerPage else { return [combined] }
             return GlassesTextPaginator.pages(for: combined, maxCharactersPerPage: maxCharactersPerPage, overlapWordCount: 0)
         }
