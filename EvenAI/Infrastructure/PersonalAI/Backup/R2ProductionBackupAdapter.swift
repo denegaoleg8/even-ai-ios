@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 
 /// A compile-time capability: proof that a remote-capable `R2BackupStore`
 /// (one with a live credential provider + transport) is being composed **here**,
@@ -74,5 +75,297 @@ enum R2ProductionBackupAdapter {
     /// SHA-256, never the id, never an email or username.
     static func objectNamespaceRoot(ownerTag: String) throws -> String {
         try BackupObjectNamespace.ownerRoot(ownerTag: ownerTag)
+    }
+}
+
+/// **R2 Durability V1 — the off-device backup composition seam.**
+///
+/// The whole encrypted-backup pipeline (archive → seal → version → store →
+/// verify → restore → validate) plus the recovery-key wrapping is wired and
+/// tested. The one thing V1 does **not** include is a real Cloudflare R2
+/// secondary — activating R2 requires a Cloudflare payment method, an
+/// explicitly-gated action. This is the single place that secondary is added
+/// later.
+///
+/// `configuredWorkerEndpoint` is `nil` in V1 — there is no deployed Worker,
+/// no R2 bucket, and no endpoint literal anywhere in the app — so
+/// `PersonalAIContainer.live` keeps its `LocalDirectoryBackupStore`. When a
+/// Worker exists, `makeBackupStore` returns
+/// `CompositeBackupStore(primary: LocalDirectoryBackupStore(), secondaries:
+/// [R2 store])` and nothing in the coordinator, encryption, recovery flow, or
+/// domain layer changes — they already speak only `BackupStore`.
+///
+/// Lives in Infrastructure (next to the adapter it uses), *not* in the
+/// composition root or the domain layer, so the provider-neutrality guard on
+/// `EvenAI/Core` and on `PersonalAIContainer.swift` stays intact.
+enum PersonalAIRemoteBackupComposition {
+
+    /// The Worker `/presign` endpoint, or `nil` when no off-device backup
+    /// target is configured. **Always `nil` in V1.** A future build reads it
+    /// from a build setting / remote config; never a source literal.
+    static var configuredWorkerEndpoint: URL? { nil }
+
+    /// The R2 backup secondary, or `nil` when unconfigured (V1).
+    static func makeRemoteSecondary(
+        ownerID: @escaping @Sendable () -> String?,
+        identityToken: @escaping @Sendable () async throws -> String
+    ) -> (any BackupStore)? {
+        guard let endpoint = configuredWorkerEndpoint, let owner = ownerID(), !owner.isEmpty else {
+            return nil
+        }
+        return R2ProductionBackupAdapter.makeStore(
+            credentials: WorkerBackupCredentialProvider(
+                endpoint: endpoint,
+                authenticatedUserID: owner,
+                identityToken: identityToken
+            ),
+            transport: URLSessionBackupObjectTransport()
+        )
+    }
+
+    /// On-device primary always; R2 secondary only when configured.
+    static func makeBackupStore(
+        ownerID: @escaping @Sendable () -> String?,
+        identityToken: @escaping @Sendable () async throws -> String = { throw BackupCredentialError.notConfigured }
+    ) -> any BackupStore {
+        let primary = LocalDirectoryBackupStore()
+        if let secondary = makeRemoteSecondary(ownerID: ownerID, identityToken: identityToken) {
+            return CompositeBackupStore(primary: primary, secondaries: [secondary])
+        }
+        return primary
+    }
+
+    /// The ownership-adoption client, or `nil` when unconfigured (V1 — same
+    /// gate as `makeRemoteSecondary`). `nil` in every shipping build today.
+    ///
+    /// `identityToken` is used ONLY for `/adopt/register` (publishing the
+    /// ownership key on a device that already owns the namespace under
+    /// whatever identity mechanism is live) — `/adopt/confirm`, the
+    /// new-device path, never needs it, which is the whole point of proving
+    /// itself via App Attest + the Recovery-Code-v2 signature instead.
+    /// Defaults to throwing `.notConfigured`: V1 has no real identity
+    /// provider, so registration stays honestly unreachable even if a
+    /// future build configures `configuredWorkerEndpoint` — never a fake
+    /// "always succeeds" stand-in.
+    static func makeOwnershipAdopter(
+        appAttest: any AppAttestProviding,
+        attestKeyStore: any AppAttestKeyStoring,
+        identityToken: @escaping @Sendable () async throws -> String = { throw BackupCredentialError.notConfigured }
+    ) -> (any BackupOwnershipAdopting)? {
+        guard let endpoint = configuredWorkerEndpoint else { return nil }
+        return WorkerOwnershipAdoptionClient(
+            endpoint: endpoint, appAttest: appAttest, attestKeyStore: attestKeyStore, identityToken: identityToken
+        )
+    }
+}
+
+// MARK: - Ownership adoption — real (HTTP) client
+
+/// Real `BackupOwnershipAdopting` — see `BackupOwnershipAdopting`'s own doc
+/// comment for the full trust model. Talks to the backup Worker's
+/// `POST /adopt/register`, `POST /adopt/challenge`, `POST /adopt/confirm`.
+/// **Compiled, instantiated nowhere in a shipping build** — `configuredWorkerEndpoint`
+/// is `nil` in V1, so `PersonalAIRemoteBackupComposition.makeOwnershipAdopter`
+/// never returns one today.
+struct WorkerOwnershipAdoptionClient: BackupOwnershipAdopting {
+
+    /// The backup Worker's base URL (same host as the `/presign` endpoint);
+    /// `/adopt/…` paths are appended to it.
+    let endpoint: URL
+    let appAttest: any AppAttestProviding
+    /// Persists the one App Attest key this device generates, and whether it
+    /// has completed one-time attestation — see `AppAttestKeyStoring`.
+    let attestKeyStore: any AppAttestKeyStoring
+    /// Identity token for `/adopt/register` only — see `makeOwnershipAdopter`'s
+    /// doc comment. Defaults to throwing (no real identity provider in V1).
+    let identityToken: @Sendable () async throws -> String
+    let session: URLSession
+
+    init(
+        endpoint: URL,
+        appAttest: any AppAttestProviding,
+        attestKeyStore: any AppAttestKeyStoring,
+        identityToken: @escaping @Sendable () async throws -> String = { throw BackupCredentialError.notConfigured },
+        session: URLSession = .shared
+    ) {
+        self.endpoint = endpoint
+        self.appAttest = appAttest
+        self.attestKeyStore = attestKeyStore
+        self.identityToken = identityToken
+        self.session = session
+    }
+
+    // MARK: wire shapes (private — this is the ONLY place they're used)
+
+    private struct RegisterRequestBody: Encodable {
+        var ownerTag: String
+        var ownershipPublicKey: String   // base64
+    }
+    private struct RegisterResponseBody: Decodable { var ok: Bool }
+
+    private struct ChallengeRequestBody: Encodable { var ownerTag: String }
+    private struct ChallengeResponseBody: Decodable {
+        var challenge: String            // base64
+        var expiresInSeconds: Double
+    }
+
+    private struct ConfirmRequestBody: Encodable {
+        var ownerTag: String
+        var challenge: String            // base64, echoed back verbatim
+        var appAttestKeyID: String
+        var appAttestAssertion: String?  // base64 — present once a key is attested
+        var attestationObject: String?   // base64 — present ONLY on first-ever use of a key
+        var ownershipPublicKey: String   // base64
+        var ownershipProof: String       // base64
+    }
+    private struct ConfirmResponseBody: Decodable {
+        var token: String
+        var ownerTag: String
+        var expiresInSeconds: Double
+    }
+
+    private struct WireErrorBody: Decodable { var error: WireError }
+    private struct WireError: Decodable { var code: String; var message: String }
+
+    // MARK: BackupOwnershipAdopting
+
+    func registerOwnershipKey(ownerTag: String, recoveryKey: PersonalAIRecoveryKey) async throws {
+        // Reuses whatever identity mechanism already authenticates this
+        // device for `ownerTag` — never the recovery key, never App Attest
+        // (registration happens on a device that already legitimately owns
+        // the namespace, so there is nothing to newly "prove" here beyond
+        // the identity it already has).
+        let bearer: String
+        do { bearer = try await identityToken() }
+        catch { throw BackupOwnershipError.notConfigured }
+        let publicKey = RecoveryOwnershipKey.publicKeyData(for: recoveryKey)
+        let body = RegisterRequestBody(ownerTag: ownerTag, ownershipPublicKey: publicKey.base64EncodedString())
+        _ = try await post(path: "adopt/register", body: body, as: RegisterResponseBody.self, bearer: bearer)
+    }
+
+    func adopt(ownerTag: String, recoveryKey: PersonalAIRecoveryKey) async throws -> BackupAuthorizationSession {
+        // 1. Ensure App Attest support up front — fail closed immediately,
+        //    never attempt a network round trip a device cannot complete.
+        guard await appAttest.isSupported() else { throw BackupOwnershipError.attestationUnsupported }
+
+        // 2. Ensure this device has a local App Attest key (generated once,
+        //    reused for the app's lifetime — never regenerated per call).
+        let keyID: AppAttestKeyID
+        if let existing = attestKeyStore.currentKeyID() {
+            keyID = existing
+        } else {
+            do {
+                keyID = try await appAttest.generateKey()
+            } catch {
+                throw BackupOwnershipError.attestationFailed
+            }
+            attestKeyStore.setCurrentKeyID(keyID)
+        }
+        let needsAttestation = !attestKeyStore.isAttested()
+
+        // 3. Fresh single-use challenge, bound to the claimed ownerTag.
+        let challengeResponse: ChallengeResponseBody
+        do {
+            challengeResponse = try await post(
+                path: "adopt/challenge",
+                body: ChallengeRequestBody(ownerTag: ownerTag),
+                as: ChallengeResponseBody.self,
+                bearer: nil
+            )
+        } catch let e as BackupOwnershipError {
+            throw e
+        } catch {
+            throw BackupOwnershipError.network
+        }
+        guard let challenge = Data(base64Encoded: challengeResponse.challenge) else {
+            throw BackupOwnershipError.proofInvalid
+        }
+        let clientDataHash = Data(SHA256.hash(data: challenge))
+
+        // 4. Prove App Attest legitimacy — a one-time attestation if this key
+        //    has never been attested, else a cheap per-request assertion.
+        var attestationObjectB64: String?
+        var assertionB64: String?
+        do {
+            if needsAttestation {
+                let attestation = try await appAttest.attestKey(keyID, clientDataHash: clientDataHash)
+                attestationObjectB64 = attestation.base64EncodedString()
+            } else {
+                let assertion = try await appAttest.generateAssertion(keyID, clientDataHash: clientDataHash)
+                assertionB64 = assertion.base64EncodedString()
+            }
+        } catch is AppAttestError {
+            throw BackupOwnershipError.attestationFailed
+        }
+
+        // 5. Prove Recovery-Code-v2 ownership — locally derive the
+        //    deterministic ownership keypair and sign the SAME challenge,
+        //    bound to this exact ownerTag. Neither the raw code nor the raw
+        //    recovery key is ever read by anything past this point.
+        let ownershipPublicKey = RecoveryOwnershipKey.publicKeyData(for: recoveryKey)
+        let ownershipProof = RecoveryOwnershipKey.signAdoption(challenge: challenge, ownerTag: ownerTag, recoveryKey: recoveryKey)
+
+        let confirmBody = ConfirmRequestBody(
+            ownerTag: ownerTag,
+            challenge: challengeResponse.challenge,
+            appAttestKeyID: keyID.value,
+            appAttestAssertion: assertionB64,
+            attestationObject: attestationObjectB64,
+            ownershipPublicKey: ownershipPublicKey.base64EncodedString(),
+            ownershipProof: ownershipProof.base64EncodedString()
+        )
+        let confirmed = try await post(path: "adopt/confirm", body: confirmBody, as: ConfirmResponseBody.self, bearer: nil)
+        // The Worker verified the attestation/assertion for real — only now
+        // is it safe to remember this key as attested.
+        if needsAttestation { attestKeyStore.markAttested() }
+
+        return BackupAuthorizationSession(
+            token: confirmed.token,
+            ownerTag: confirmed.ownerTag,
+            expiresAt: Date().addingTimeInterval(confirmed.expiresInSeconds)
+        )
+    }
+
+    // MARK: HTTP plumbing
+
+    private func post<Body: Encodable, Response: Decodable>(
+        path: String,
+        body: Body,
+        as: Response.Type,
+        bearer: String?
+    ) async throws -> Response {
+        var request = URLRequest(url: endpoint.appendingPathComponent(path))
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        if let bearer { request.setValue("Bearer \(bearer)", forHTTPHeaderField: "Authorization") }
+        request.httpBody = try JSONEncoder().encode(body)
+
+        let data: Data
+        let response: URLResponse
+        do { (data, response) = try await session.data(for: request) }
+        catch { throw BackupOwnershipError.network }
+
+        guard let http = response as? HTTPURLResponse else { throw BackupOwnershipError.network }
+        guard (200..<300).contains(http.statusCode) else {
+            throw Self.error(for: http.statusCode, data: data)
+        }
+        guard let decoded = try? JSONDecoder().decode(Response.self, from: data) else {
+            throw BackupOwnershipError.network
+        }
+        return decoded
+    }
+
+    private static func error(for status: Int, data: Data) -> BackupOwnershipError {
+        let code = (try? JSONDecoder().decode(WireErrorBody.self, from: data))?.error.code
+        switch code {
+        case "attestation_unsupported": return .attestationUnsupported
+        case "attestation_failed": return .attestationFailed
+        case "assertion_failed": return .assertionFailed
+        case "challenge_expired": return .challengeExpired
+        case "challenge_replayed": return .challengeReplayed
+        case "proof_invalid": return .proofInvalid
+        case "owner_mismatch": return .ownerMismatch
+        default: return status == 401 || status == 403 ? .proofInvalid : .network
+        }
     }
 }

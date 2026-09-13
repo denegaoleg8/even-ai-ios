@@ -72,6 +72,54 @@ struct PersonalAICloudRestoreCoordinator: Sendable {
         return Outcome(source: .none, result: .failed)
     }
 
+    /// **R2 Durability V1 — recovery-code restore.** The exact new-iPhone /
+    /// reinstall path: identity is established (the account is signed in),
+    /// the user supplies their recovery code, and the newest off-device
+    /// backup is fetched, decrypted **locally** with the recovery key,
+    /// validated (integrity / owner / schema), and imported with
+    /// `.replaceAll`. Nothing local is touched until validation passes, so a
+    /// wrong code / wrong account / corruption is inert.
+    ///
+    /// Distinct from `restore(ownerID:)` (which tries a `PersonalCloudService`
+    /// snapshot first): this is *only* the independent-backup path, with a
+    /// recovery key, for a device that has no `SymmetricKeyStore` key for
+    /// these backups.
+    func restoreFromBackup(recovery: PersonalAIRecoveryIdentity) async -> PersonalAIRecoveryRestoreOutcome {
+        guard let backupCoordinator else { return .backupUnreadable }
+        DiagnosticTrace.log("PERSONAL_AI_RESTORE", "RECOVERY_RESTORE_START")
+
+        switch await backupCoordinator.loadLatestBackupBundle(using: recovery.recoveryKey) {
+        case .success(let bundle):
+            guard Self.bundleOwnerMatches(bundle, ownerID: recovery.ownerID) else {
+                DiagnosticTrace.log("PERSONAL_AI_RESTORE", "RECOVERY_RESTORE_FAILURE code=ownerMismatch")
+                return .ownerMismatch
+            }
+            let result = await dataStore.importBundle(bundle, strategy: .replaceAll)
+            guard result.succeeded else {
+                DiagnosticTrace.log("PERSONAL_AI_RESTORE", "RECOVERY_RESTORE_FAILURE code=importFailed")
+                return .backupUnreadable
+            }
+            await syncCursor(to: bundle)
+            await dataStore.updateSyncState { $0.needsCloudRestore = false }
+            DiagnosticTrace.log("PERSONAL_AI_RESTORE", "RECOVERY_RESTORE_SUCCESS counts=\(bundle.manifest.counts)")
+            return .restored(memories: result.memoriesImported, messages: result.messagesImported)
+
+        case .failure(let error):
+            DiagnosticTrace.log("PERSONAL_AI_RESTORE", "RECOVERY_RESTORE_FAILURE code=\(error.code)")
+            switch error {
+            case .notAFile: return .noBackupFound
+            case .ownerMismatch: return .ownerMismatch
+            case .corrupt: return .codeDoesNotMatchBackup   // the newest object would not open with this key
+            default: return .backupUnreadable
+            }
+        }
+    }
+
+    private static func bundleOwnerMatches(_ bundle: PersonalDataBundle, ownerID: String) -> Bool {
+        guard let bundleOwner = bundle.manifest.ownerID, !bundleOwner.isEmpty else { return true }
+        return bundleOwner == ownerID
+    }
+
     private func syncCursor(to bundle: PersonalDataBundle) async {
         // The snapshot's records already carry server revisions; set the
         // cursor to the highest so the first incremental pull only fetches

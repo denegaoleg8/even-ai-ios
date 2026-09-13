@@ -60,7 +60,8 @@ struct PersonalCloudProductionAuditTests {
             cloudService: nil,
             environment: .notConfigured,
             keyStore: keyStore,
-            ownerBox: PersonalOwnerBox()
+            ownerBox: PersonalOwnerBox(),
+            recoveryKeyManager: RecoveryKeyManager(store: InMemoryRecoveryKeyStore())
         )
         let service = PersonalAIService(store: mem, contextBuilder: DefaultPersonalAIContextBuilder(store: mem), modelProvider: FakePersonalAIModelProvider(), conversationStore: conv, cloud: bundle)
 

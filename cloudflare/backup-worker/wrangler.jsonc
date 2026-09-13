@@ -19,6 +19,12 @@
   // never read this value. It MUST be replaced with a real namespace id
   // before any real `wrangler deploy`.
   "kv_namespaces": [
-    { "binding": "REPLAY_NONCES", "id": "REPLACE_BEFORE_REAL_DEPLOY" }
+    { "binding": "REPLAY_NONCES", "id": "REPLACE_BEFORE_REAL_DEPLOY" },
+    // Ownership-adoption state (registered ownership public keys, adopt
+    // challenges, attested App Attest keys — see src/adopt.ts). Also no real
+    // namespace created; same placeholder-only posture as REPLAY_NONCES.
+    // Kept SEPARATE from REPLAY_NONCES so presign-replay dedupe and
+    // ownership-adoption state never share key space.
+    { "binding": "OWNERSHIP_STATE", "id": "REPLACE_BEFORE_REAL_DEPLOY" }
   ]
 }

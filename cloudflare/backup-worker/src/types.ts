@@ -9,6 +9,28 @@ export interface PresignRequestBody {
   operation: BackupObjectOperation;
   key: string;
   ownerTag: string;
+  /** Optional client-supplied single-use token. When present, the replay
+   * dedupe keys on `(subject, nonce)` — so re-sending a captured request body
+   * is rejected regardless of the operation/key. When absent (older client),
+   * the Worker falls back to the coarser `(subject, operation, key)` dedupe.
+   * Mirrors the additive `nonce` field on the Swift `PresignRequestBody`. */
+  nonce?: string;
+}
+
+/** `POST /delete-all` — remove every backup object for the authenticated
+ * owner. No presigned URLs: the Worker deletes via its own R2 binding, so a
+ * client never receives a delete capability for a whole namespace. */
+export interface DeleteAllRequestBody {
+  /** Unverified claim, cross-checked only; the owner acted on is always the
+   * one derived from the verified identity. */
+  ownerTag: string;
+  nonce?: string;
+}
+
+export interface DeleteAllResponseBody {
+  ok: true;
+  /** How many objects were removed under the owner's namespace. */
+  deleted: number;
 }
 
 export interface GrantScope {
@@ -56,4 +78,59 @@ export interface Env {
   // DEV-ONLY test identity mechanism (see auth.ts). Must never be "true" in
   // a real deployment; documented here, not enabled anywhere by this pass.
   ALLOW_DEV_IDENTITY?: string;
+
+  // Ownership-adoption state (see adopt.ts): registered ownership public
+  // keys, single-use adopt challenges, and the App-Attest-attested-key
+  // record. A SEPARATE KV namespace from REPLAY_NONCES so the two concerns
+  // (presign replay vs. ownership adoption) never share key space. NOT
+  // created by this pass — same placeholder-only posture as REPLAY_NONCES;
+  // see wrangler.jsonc.
+  OWNERSHIP_STATE: KVNamespace;
+
+  // DEV-ONLY App Attest verification mechanism (see appAttest.ts). Must
+  // never be "true" in a real deployment; documented here, not enabled
+  // anywhere by this pass. A SEPARATE flag from ALLOW_DEV_IDENTITY —
+  // App Attest (device legitimacy) and the `/presign` identity check
+  // (which user) are different trust boundaries and must be independently
+  // toggleable.
+  ALLOW_DEV_ATTESTATION?: string;
+}
+
+// MARK: - /adopt wire types — mirror
+// EvenAI/Infrastructure/PersonalAI/Backup/R2ProductionBackupAdapter.swift's
+// WorkerOwnershipAdoptionClient private wire shapes exactly.
+
+export interface AdoptRegisterRequestBody {
+  ownerTag: string;
+  /** base64 Ed25519 public key — see RecoveryOwnershipKey.swift. Never the
+   * recovery key, never the recovery code. */
+  ownershipPublicKey: string;
+}
+export interface AdoptRegisterResponseBody {
+  ok: true;
+}
+
+export interface AdoptChallengeRequestBody {
+  ownerTag: string;
+}
+export interface AdoptChallengeResponseBody {
+  challenge: string; // base64
+  expiresInSeconds: number;
+}
+
+export interface AdoptConfirmRequestBody {
+  ownerTag: string;
+  challenge: string; // base64, echoed back verbatim
+  appAttestKeyID: string;
+  /** base64 — present once a key is already attested. */
+  appAttestAssertion?: string;
+  /** base64 — present ONLY the first time a given App Attest key is used. */
+  attestationObject?: string;
+  ownershipPublicKey: string; // base64
+  ownershipProof: string; // base64
+}
+export interface AdoptConfirmResponseBody {
+  token: string;
+  ownerTag: string;
+  expiresInSeconds: number;
 }

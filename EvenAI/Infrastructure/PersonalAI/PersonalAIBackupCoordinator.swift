@@ -158,6 +158,18 @@ actor PersonalAIBackupCoordinator {
     /// this user. Skips a corrupt/foreign newest object and falls through to
     /// the previous good one.
     func loadLatestBackupBundle() async -> Result<PersonalDataBundle, ImportError> {
+        await loadLatestBackupBundle(using: nil)
+    }
+
+    /// As above, but for a device that no longer has the original Keychain
+    /// key: a `"EAPB2"` wrapped backup is opened with the user-supplied
+    /// `recoveryKey`. `nil` = same-device path (device key only). When a
+    /// recovery key is supplied the wrapped (recovery-slot) open is tried
+    /// first and the device-slot open is the fallback (so it still works on
+    /// the original device). A recovery key that matches no slot in the
+    /// newest object is not an error for that object alone — it falls through
+    /// to the previous backup, exactly like a corrupt one.
+    func loadLatestBackupBundle(using recoveryKey: PersonalAIRecoveryKey?) async -> Result<PersonalDataBundle, ImportError> {
         guard let ownerID = ownerIDProvider(), !ownerID.isEmpty else { return .failure(.unreadable) }
         guard let handles = try? await backupStore.listBackups(ownerID: ownerID), !handles.isEmpty else {
             return .failure(.notAFile)
@@ -168,7 +180,7 @@ actor PersonalAIBackupCoordinator {
             guard let sealed = try? await backupStore.getBackup(handle, ownerID: ownerID) else {
                 lastError = .unreadable; continue
             }
-            guard let plaintext = try? encryption.open(sealed) else {
+            guard let plaintext = Self.open(sealed, encryption: encryption, recoveryKey: recoveryKey) else {
                 lastError = .corrupt("backup will not decrypt"); continue
             }
             switch PersonalDataImporter.validate(plaintext) {
@@ -182,6 +194,44 @@ actor PersonalAIBackupCoordinator {
             }
         }
         return .failure(lastError)
+    }
+
+    /// Try the recovery slot first (new device), then the device slot
+    /// (original device). Pure — a failed attempt throws and is swallowed
+    /// here; nothing is mutated.
+    private static func open(
+        _ sealed: Data,
+        encryption: any BackupEncryptionProviding,
+        recoveryKey: PersonalAIRecoveryKey?
+    ) -> Data? {
+        if let recoveryKey, let aes = encryption as? AESGCMBackupEncryption,
+           let plaintext = try? aes.open(sealed, using: recoveryKey) {
+            return plaintext
+        }
+        return try? encryption.open(sealed)
+    }
+
+    /// Remove **every** off-device backup for the signed-in user — the
+    /// "Delete cloud backup" action. **Does not touch local Personal AI
+    /// data.** Best-effort + idempotent. Returns `false` only when there is
+    /// no authenticated owner.
+    @discardableResult
+    func deleteAllBackups() async -> Bool {
+        guard let ownerID = ownerIDProvider(), !ownerID.isEmpty else { return false }
+        DiagnosticTrace.log("PERSONAL_AI_BACKUP", "DELETE_ALL_START")
+        do {
+            try await backupStore.deleteAllBackups(ownerID: ownerID)
+            await dataStore.updateSyncState {
+                $0.lastBackupSucceededAt = nil
+                $0.lastBackupChecksum = nil
+                $0.lastBackupRecordCounts = [:]
+            }
+            DiagnosticTrace.log("PERSONAL_AI_BACKUP", "DELETE_ALL_DONE")
+            return true
+        } catch {
+            DiagnosticTrace.log("PERSONAL_AI_BACKUP", "DELETE_ALL_FAILED code=\(Self.storeCode(for: error, fallback: "delete"))")
+            return false
+        }
     }
 
     // MARK: - Retention

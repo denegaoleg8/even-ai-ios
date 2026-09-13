@@ -37,12 +37,15 @@ struct RootView: View {
         .task {
             await authState.restoreSession()
         }
-        // Keep Personal AI Cloud's owner identity in step with auth. This is
-        // the ONLY coupling between the two — a pure, one-way identity
-        // handoff; a Personal AI failure still cannot reach auth or the AI
-        // Conversation core.
+        // Personal AI resolves its own canonical owner identity (V1: this
+        // device's Keychain-stable id — see `PersonalAIIdentityProvider`), so
+        // backup/recovery works with no account and no backend. The legacy
+        // EvenAI account session is deliberately NOT wired in as the account
+        // identity: it is decommissioned and must never key disaster recovery.
+        // When a durable, verified account identity exists, pass it as the
+        // argument here.
         .task(id: authState.currentUser?.id) {
-            await personalAI.updateOwner(authState.currentUser?.id.uuidString)
+            await personalAI.updateOwner(nil)
         }
         // `AIConversationEngine` is app-level and must outlive any one
         // screen, but the `Translation` framework only vends a usable

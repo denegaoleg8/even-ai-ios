@@ -67,6 +67,16 @@ actor CompositeBackupStore: BackupStore {
         }
     }
 
+    /// Fan the account-wide purge out to every store. Best-effort on each —
+    /// a secondary (R2) being offline must not stop the local copy from being
+    /// cleared, and vice versa.
+    func deleteAllBackups(ownerID: String) async throws {
+        try? await primary.deleteAllBackups(ownerID: ownerID)
+        for store in secondaries {
+            try? await store.deleteAllBackups(ownerID: ownerID)
+        }
+    }
+
     private static func code(for error: Error) -> String {
         if let t = error as? BackupTransportError { return t.code }
         if let c = error as? BackupCredentialError { return c.code }

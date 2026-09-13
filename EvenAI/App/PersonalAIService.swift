@@ -52,6 +52,13 @@ final class PersonalAIService {
     private(set) var pendingSyncCount = 0
     private(set) var isAuthenticated = false
 
+    // MARK: R2 Durability V1 — recovery protection observable state
+    /// Whether the device has a recovery key set up and whether the user has
+    /// acknowledged saving the code. Drives the "Recovery Protection" UI.
+    /// Never carries the code or key material — only a non-reversible
+    /// fingerprint and two booleans.
+    private(set) var recoveryProtection: PersonalAIRecoveryProtectionStatus = .notSignedIn
+
     /// True only when memory genuinely survives loss of this device.
     var cloudProvidesDurability: Bool { cloudEnvironment.providesDurability }
     /// Whether a real or simulated cloud service exists to sync against.
@@ -104,6 +111,7 @@ final class PersonalAIService {
     /// Chat "always opens".
     func open() async {
         if let cloud {
+            await ensureOwnerIdentity()
             let state = await cloud.dataStore.syncState()
             // With no cloud service wired, sync is impossible — never let a
             // stale persisted `cloudSyncEnabled` flag imply otherwise.
@@ -112,6 +120,7 @@ final class PersonalAIService {
             lastBackupAt = state.lastBackupSucceededAt
             pendingSyncCount = state.pendingMutationCount
             isAuthenticated = cloud.ownerBox.ownerID != nil
+            await refreshRecoveryProtection()
             // A device that authenticated but has no local data yet → pull
             // the whole Personal AI down before showing an empty chat.
             if state.needsCloudRestore, isAuthenticated, cloudSyncEnabled, hasCloudService {
@@ -126,22 +135,29 @@ final class PersonalAIService {
         triggerBackgroundSync()
     }
 
-    /// Wire the signed-in identity through to the cloud engines. Called from
-    /// the view layer on `authState.currentUser` changes. Signing out keeps
-    /// **all** local data — it only stops uploading.
-    func updateOwner(_ ownerID: String?) async {
+    /// Wire a durable, verified **account** identity (or its absence) into the
+    /// Personal AI owner. Called from the view layer when account state
+    /// changes.
+    ///
+    /// The canonical owner id is resolved by `identityProvider`: the account id
+    /// if one is given, otherwise this device's Keychain-stable identity — so
+    /// backup/recovery has a working owner **with no account and no backend**.
+    /// The decommissioned legacy session id must NOT be passed here.
+    func updateOwner(_ accountID: String?) async {
         guard let cloud else { return }
+        let resolved = cloud.identityProvider.canonicalOwnerID(accountID: accountID)
         let previous = cloud.ownerBox.ownerID
-        guard previous != ownerID else { return }
-        cloud.ownerBox.ownerID = ownerID
-        isAuthenticated = ownerID != nil
+        // `isAuthenticated` means "a canonical owner identity is resolved" — in
+        // V1 that is always true (device-stable), so cloud-sync affordances no
+        // longer require a legacy account. Recovery never gates on it.
+        isAuthenticated = resolved != nil
+        guard previous != resolved else { return }
+        cloud.ownerBox.ownerID = resolved
+        await refreshRecoveryProtection()
 
-        if ownerID == nil {
-            // Signed out — freeze sync, keep local data.
-            return
-        }
-        // Newly signed in. If there is nothing local, mark for a restore on
-        // the next open(); otherwise just resume syncing.
+        guard resolved != nil else { return }
+        // Owner identity changed (or first resolved). If there is nothing
+        // local, mark for a restore on the next open(); otherwise resume sync.
         let localMemories = await store.allMemories()
         let localMessages = await conversationStore.allMessages()
         let hasLocal = !localMemories.isEmpty || !localMessages.isEmpty
@@ -150,6 +166,14 @@ final class PersonalAIService {
             if !hasLocal { await restoreFromCloud() }
             triggerBackgroundSync()
         }
+    }
+
+    /// Make sure a canonical owner id is resolved (device-stable, no account
+    /// needed) so backup/recovery always has a working namespace. A no-op once
+    /// one is set — the container resolves it at construction.
+    private func ensureOwnerIdentity() async {
+        guard let cloud, cloud.ownerBox.ownerID == nil else { return }
+        cloud.ownerBox.ownerID = cloud.identityProvider.canonicalOwnerID(accountID: nil)
     }
 
     func startNewConversation() async {
@@ -233,6 +257,234 @@ final class PersonalAIService {
         return outcome
     }
 
+    // MARK: - R2 Durability V1 — recovery protection
+
+    /// Recompute `recoveryProtection` from the resolved owner identity + the
+    /// device's recovery-key cache.
+    func refreshRecoveryProtection() async {
+        guard let cloud else { recoveryProtection = .notSignedIn; return }
+        await ensureOwnerIdentity()
+        let hasOwnerIdentity = cloud.ownerBox.ownerID?.isEmpty == false
+        recoveryProtection = await cloud.recoveryKeyManager.status(hasOwnerIdentity: hasOwnerIdentity)
+    }
+
+    /// Generate a **fresh** recovery key on this device and return the v2
+    /// recovery code to show the user **exactly once**. Replaces any existing
+    /// key (the caller gates this behind a confirmation). No account and no
+    /// backend required — the code is keyed to this device's stable identity.
+    ///
+    /// The code is never persisted by this service, never logged, and must not
+    /// be held longer than the "save your code" screen needs it.
+    func setUpRecoveryProtection() async -> PersonalAIRecoveryCode? {
+        await makeRecoveryKey(rotate: false)
+    }
+
+    /// A short, user-facing reason the last recovery‑code action failed, or
+    /// `nil`. Never the code or any key material — a plain sentence.
+    private(set) var recoveryError: String?
+
+    private func makeRecoveryKey(rotate: Bool) async -> PersonalAIRecoveryCode? {
+        recoveryError = nil
+        await ensureOwnerIdentity()
+        // Privacy-safe: which guard stopped the action + whether a stable owner
+        // identity is present — never any key/account material.
+        DiagnosticTrace.log("PERSONAL_AI_RECOVERY", "createCode stage=serviceEntry rotate=\(rotate) cloudStack=\(cloud != nil ? "yes" : "no") ownerIDPresent=\(cloud?.ownerBox.ownerID != nil ? "yes" : "no")")
+        guard let cloud else {
+            recoveryError = "Personal AI Cloud isn't available in this build."
+            DiagnosticTrace.log("PERSONAL_AI_RECOVERY", "createCode outcome=failed reason=noCloudStack")
+            return nil
+        }
+        guard let ownerID = cloud.ownerBox.ownerID, !ownerID.isEmpty else {
+            recoveryError = "Couldn't establish this device's Personal AI identity. Unlock the device and try again."
+            DiagnosticTrace.log("PERSONAL_AI_RECOVERY", "createCode outcome=failed reason=noOwnerIdentity")
+            return nil
+        }
+        do {
+            let key = try await (rotate ? cloud.recoveryKeyManager.rotate() : cloud.recoveryKeyManager.generateAndCache())
+            await refreshRecoveryProtection()
+            // Content-free: outcome only — never the code, never the key id.
+            DiagnosticTrace.log("PERSONAL_AI_RECOVERY", "createCode outcome=ok rotate=\(rotate)")
+            // Best-effort remote registration — see this method's own doc
+            // comment for why a failure here never surfaces to the user or
+            // undoes the local code that was just successfully created.
+            await registerOwnershipIfConfigured(ownerID: ownerID, recoveryKey: key)
+            return PersonalAIRecoveryCode(text: key.recoveryCodeV2(ownerID: ownerID), keyFingerprint: key.keyID)
+        } catch {
+            recoveryError = "Couldn't save a recovery code to this device's Keychain. Try again."
+            DiagnosticTrace.log("PERSONAL_AI_RECOVERY", "createCode outcome=failed reason=keychain errorType=\(type(of: error))")
+            await refreshRecoveryProtection()
+            return nil
+        }
+    }
+
+    /// R2 Durability V1 Stage 1 — publish the new recovery key's ownership
+    /// public key through the adoption client, so a future new device can
+    /// adopt this namespace (see `RecoveryOwnershipKey` / `BackupOwnershipAdopting`).
+    ///
+    /// **Deliberately best-effort and non-blocking**, by product policy:
+    ///
+    /// - `cloud.ownershipAdopter` is `nil` in every shipping build today (no
+    ///   Worker endpoint is configured — R2 stays fully dormant). This is a
+    ///   silent, expected no-op, not a failure: local recovery-code creation
+    ///   must work identically whether or not remote backup is ever
+    ///   configured, per the explicit physical requirement that "Create
+    ///   Recovery Code" keeps working with no R2 bucket, no Worker, and no
+    ///   App Attest capability.
+    /// - Even when an adopter IS configured (a future build), a failure here
+    ///   (network down, Worker unreachable, no real identity provider yet)
+    ///   is logged and otherwise swallowed — it NEVER clears `recoveryCode`,
+    ///   never rolls back `recoveryKeyManager`'s already-cached local key,
+    ///   and never sets `recoveryError`. The already-generated local
+    ///   recovery code is fully valid and fully usable (same-device restore,
+    ///   local encrypted backups) with zero dependency on remote
+    ///   registration ever succeeding — remote durability is additive
+    ///   insurance on top of a complete local mechanism, never a
+    ///   precondition for it. This mirrors `CompositeBackupStore`'s existing
+    ///   "a secondary failure is never fatal" policy for backups themselves.
+    private func registerOwnershipIfConfigured(ownerID: String, recoveryKey: PersonalAIRecoveryKey) async {
+        guard let adopter = cloud?.ownershipAdopter else {
+            DiagnosticTrace.log("PERSONAL_AI_RECOVERY", "registerOwnership outcome=skipped reason=notConfigured")
+            return
+        }
+        do {
+            try await adopter.registerOwnershipKey(ownerTag: BackupOwnerTag.tag(ownerID), recoveryKey: recoveryKey)
+            DiagnosticTrace.log("PERSONAL_AI_RECOVERY", "registerOwnership outcome=ok")
+        } catch {
+            DiagnosticTrace.log("PERSONAL_AI_RECOVERY", "registerOwnership outcome=failed errorType=\(type(of: error))")
+        }
+    }
+
+    /// The recovery code currently set up on this device, for the "show my code
+    /// again" affordance — the key is already in this device's Keychain, so
+    /// surfacing it in-app is not a new exposure. `nil` when none is set up.
+    func currentRecoveryKeyForDisplay() async -> PersonalAIRecoveryCode? {
+        guard let cloud, let ownerID = cloud.ownerBox.ownerID, !ownerID.isEmpty else { return nil }
+        guard let key = await cloud.recoveryKeyManager.currentKey() else { return nil }
+        return PersonalAIRecoveryCode(text: key.recoveryCodeV2(ownerID: ownerID), keyFingerprint: key.keyID)
+    }
+
+    /// Same as `setUpRecoveryProtection` but named for the rotate action.
+    func rotateRecoveryKey() async -> PersonalAIRecoveryCode? {
+        await makeRecoveryKey(rotate: true)
+    }
+
+    /// The user confirmed they saved the recovery code somewhere safe.
+    func acknowledgeRecoveryCodeSaved() async {
+        guard let cloud else { return }
+        await cloud.recoveryKeyManager.markCurrentAcknowledged()
+        await refreshRecoveryProtection()
+    }
+
+    /// **The reinstall / new-iPhone / total-loss restore.**
+    ///
+    /// - A **v2 code** (`EARK2-…`) carries the canonical owner id: this device
+    ///   needs no prior identity — it adopts the code's owner, locates that
+    ///   namespace's newest backup, decrypts locally, validates, imports with
+    ///   `.replaceAll`, and keeps that identity for future backups.
+    /// - A **v1 code** (`EARK1-…`) carries only key material, so it can only
+    ///   restore into the identity this device *already* has (a reinstall on
+    ///   the same device — the Keychain device id survives). It cannot
+    ///   reconstruct a new-device identity; the user must generate a v2 code.
+    ///
+    /// A wrong / tampered code, a foreign namespace, or corruption changes
+    /// nothing locally and does not leave the device in a foreign namespace.
+    func restoreUsingRecoveryCode(_ code: String) async -> PersonalAIRecoveryRestoreOutcome {
+        if RecoveryCodeV2.looksLikeV2(code) {
+            return await restoreUsingV2 {
+                try PersonalAIRecoveryIdentity.fromRecoveryCodeV2(code)
+            }
+        }
+        return await restoreUsingRecovery { ownerID in
+            try PersonalAIRecoveryIdentity.fromRecoveryCode(code, ownerID: ownerID)
+        }
+    }
+
+    /// As above, from a picked recovery file (`serialized()` form). A recovery
+    /// file carries only key material (like a v1 code), so it restores into the
+    /// identity this device already has.
+    func restoreUsingRecoveryFile(_ data: Data) async -> PersonalAIRecoveryRestoreOutcome {
+        await restoreUsingRecovery { ownerID in
+            try PersonalAIRecoveryIdentity.fromRecoveryFile(data, ownerID: ownerID)
+        }
+    }
+
+    /// v2 path — the code is self-describing (owner id + key). Adopt the owner
+    /// so the backup lookup + owner check target the right namespace; roll it
+    /// back on failure so a bad code never strands this device.
+    private func restoreUsingV2(
+        _ makeIdentity: () throws -> PersonalAIRecoveryIdentity
+    ) async -> PersonalAIRecoveryRestoreOutcome {
+        guard let cloud else { return .notSignedIn }
+        let identity: PersonalAIRecoveryIdentity
+        do {
+            identity = try makeIdentity()
+        } catch {
+            DiagnosticTrace.log("PERSONAL_AI_RECOVERY", "v2Restore outcome=failed reason=invalidCode")
+            return .invalidCode
+        }
+        let previousOwner = cloud.ownerBox.ownerID
+        cloud.ownerBox.ownerID = identity.ownerID
+        let outcome = await cloud.restoreCoordinator.restoreFromBackup(recovery: identity)
+        if outcome.succeeded {
+            // This device now *is* the recovered identity — persist it so
+            // future backups keep landing in the same namespace across relaunch.
+            cloud.identityProvider.adoptRecoveredOwnerID(identity.ownerID)
+            try? await cloud.recoveryKeyManager.adopt(identity.recoveryKey)
+            await refreshAfterRestore()
+            DiagnosticTrace.log("PERSONAL_AI_RECOVERY", "v2Restore outcome=ok")
+        } else {
+            cloud.ownerBox.ownerID = previousOwner
+            await refreshRecoveryProtection()
+            DiagnosticTrace.log("PERSONAL_AI_RECOVERY", "v2Restore outcome=failed reason=\(outcome)")
+        }
+        return outcome
+    }
+
+    private func restoreUsingRecovery(
+        _ makeIdentity: (String) throws -> PersonalAIRecoveryIdentity
+    ) async -> PersonalAIRecoveryRestoreOutcome {
+        await ensureOwnerIdentity()
+        guard let cloud, let ownerID = cloud.ownerBox.ownerID else { return .notSignedIn }
+        let identity: PersonalAIRecoveryIdentity
+        do {
+            identity = try makeIdentity(ownerID)
+        } catch {
+            return .invalidCode
+        }
+        let outcome = await cloud.restoreCoordinator.restoreFromBackup(recovery: identity)
+        if outcome.succeeded {
+            // The user demonstrably holds this key — cache it so future
+            // backups on this device re-wrap for it without re-prompting.
+            try? await cloud.recoveryKeyManager.adopt(identity.recoveryKey)
+            await refreshAfterRestore()
+        }
+        return outcome
+    }
+
+    private func refreshAfterRestore() async {
+        let id = await conversationStore.currentConversationID()
+        conversationID = id
+        messages = await conversationStore.loadConversation(id: id)
+        memoryEnabled = await store.isMemoryEnabledGlobally()
+        await refreshRecoveryProtection()
+    }
+
+    /// **Delete cloud backup.** Removes every off-device backup for the
+    /// signed-in account. **Does NOT delete local Personal AI data** — the
+    /// live memory on this device is untouched. Returns `false` only when
+    /// there is no authenticated owner.
+    @discardableResult
+    func deleteCloudBackup() async -> Bool {
+        guard let cloud else { return false }
+        let ok = await cloud.backupCoordinator.deleteAllBackups()
+        if ok {
+            let state = await cloud.dataStore.syncState()
+            lastBackupAt = state.lastBackupSucceededAt
+            backupStatus = .idle
+        }
+        return ok
+    }
+
     /// Write a portable export to a temp file and return its URL (for the
     /// share sheet). `nil` when the cloud stack isn't wired.
     func exportData(_ selection: ExportSelection) async -> URL? {
@@ -297,6 +549,12 @@ final class PersonalAIService {
         await store.replaceAll(with: .empty)
         await conversationStore.wipe()
         try? cloud?.keyStore.destroy()
+        await cloud?.recoveryKeyManager.clear()
+        // Drop any owner id adopted from a past recovery; the device falls back
+        // to its own stable identity for a fresh start.
+        cloud?.identityProvider.forgetRecoveredOwnerID()
+        cloud?.ownerBox.ownerID = cloud?.identityProvider.canonicalOwnerID(accountID: nil)
+        await refreshRecoveryProtection()
         messages = []
         conversationID = nil
         cloudSyncEnabled = false

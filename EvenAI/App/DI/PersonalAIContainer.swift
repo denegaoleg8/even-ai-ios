@@ -53,6 +53,24 @@ struct PersonalAIContainer: Sendable {
     let cloudEnvironment: PersonalCloudEnvironment
     let keyStore: SymmetricKeyStore
     let ownerBox: PersonalOwnerBox
+    /// R2 Durability V1 — resolves the canonical Personal AI owner id
+    /// (device-stable Keychain identity for V1; a durable account identity if
+    /// one ever exists). Recovery works with NO account and NO backend.
+    let identityProvider: any PersonalAIIdentityProviding
+    /// R2 Durability V1 — the device's recovery-key cache (convenience only;
+    /// the user-held recovery code is the disaster-recovery root).
+    let recoveryKeyStore: any RecoveryKeyStore
+    /// R2 Durability V1 — owns recovery-key generation / acknowledgement /
+    /// rotation. Backups are sealed `"EAPB2"` (recovery-capable) exactly when
+    /// `recoveryKeyStore.current()` is non-nil.
+    let recoveryKeyManager: RecoveryKeyManager
+    /// R2 Durability V1 Stage 1 — App Attest + Recovery-Code-v2 ownership
+    /// adoption. **Always constructed, always dormant in production** —
+    /// `PersonalAIRemoteBackupComposition.configuredWorkerEndpoint` is `nil`
+    /// in V1, so this is `nil` in every shipping build. Registering an
+    /// ownership key (when a recovery code is created) is always best-effort
+    /// and never blocks or fails local recovery-code creation.
+    let ownershipAdopter: (any BackupOwnershipAdopting)?
 
     /// Production. No external cloud provider — local-only, honestly labelled.
     /// A developer build launched with `-EvenAISimulatedCloud` gets the
@@ -76,7 +94,13 @@ struct PersonalAIContainer: Sendable {
     }
 
     static func make(cloudService: (any PersonalCloudService)?, environment: PersonalCloudEnvironment) -> PersonalAIContainer {
-        let ownerBox = PersonalOwnerBox()
+        // Resolve a canonical owner id up front so backup/recovery always has a
+        // working namespace — V1: this device's Keychain-stable identity, no
+        // account and no backend required. `updateOwner(_:)` can later upgrade
+        // it to a durable account identity, or a Recovery Code v2 restore can
+        // replace it with the recovered identity.
+        let identityProvider = PersonalAIIdentityProvider()
+        let ownerBox = PersonalOwnerBox(ownerID: identityProvider.canonicalOwnerID(accountID: nil))
         let keyStore: SymmetricKeyStore = KeychainSymmetricKeyStore()
         let fileStore = EncryptedDocumentFile(keyStore: keyStore)
 
@@ -97,6 +121,19 @@ struct PersonalAIContainer: Sendable {
             ownerID: { ownerBox.ownerID }
         )
 
+        // R2 Durability V1 — recovery key. The Keychain cache is a
+        // convenience so day-to-day backups re-wrap without re-prompting; the
+        // disaster-recovery root is the code the user saved. `AESGCMBackupEncryption`
+        // reads this same store on every `seal`, so backups become `"EAPB2"`
+        // (recovery-capable) the moment the user sets a recovery key up.
+        let recoveryKeyStore: any RecoveryKeyStore = KeychainRecoveryKeyStore()
+        let recoveryKeyManager = RecoveryKeyManager(store: recoveryKeyStore)
+        let backupEncryption = AESGCMBackupEncryption(
+            keyStore: keyStore,
+            ownerID: { ownerBox.ownerID },
+            recoveryKey: { (try? recoveryKeyStore.current()) ?? nil }
+        )
+
         let syncEngine = PersonalAISyncEngine(
             dataStore: dataStore,
             cloudService: cloudService,
@@ -104,19 +141,39 @@ struct PersonalAIContainer: Sendable {
             memoryEnabled: { await memoryStore.isMemoryEnabledGlobally() }
         )
 
-        // Local backup files work regardless of whether a cloud is wired —
-        // an honest "keep a copy you control" affordance, not fake DR.
+        // R2 Durability V1 keeps the same on-device backup store as before
+        // (`LocalDirectoryBackupStore`) — no external infra is configured.
+        // The ONE change here is `encryption: backupEncryption`, which reads
+        // the recovery key so backups are sealed `"EAPB2"` (recovery-capable)
+        // once the user sets a recovery code up. The provider-independent R2
+        // secondary is composed by `PersonalAIRemoteBackupComposition`
+        // (Infrastructure) when a Worker endpoint exists — never, in V1.
         let backupCoordinator = PersonalAIBackupCoordinator(
             dataStore: dataStore,
             backupStore: LocalDirectoryBackupStore(),
             keyStore: keyStore,
-            ownerID: { ownerBox.ownerID }
+            ownerID: { ownerBox.ownerID },
+            encryption: backupEncryption
         )
 
         let restoreCoordinator = PersonalAICloudRestoreCoordinator(
             dataStore: dataStore,
             cloudService: cloudService,
             backupCoordinator: backupCoordinator
+        )
+
+        // R2 Durability V1 Stage 1 — the ownership-adoption client. Always
+        // constructed (so "Create Recovery Code" can genuinely call
+        // `registerOwnershipKey` the moment a real Worker endpoint and
+        // identity source exist), always `nil` today: `makeOwnershipAdopter`
+        // gates on `configuredWorkerEndpoint`, which is `nil` in V1. Real
+        // `DeviceAppAttestProvider` / `KeychainAppAttestKeyStore` — both are
+        // themselves dormant/no-ops until App Attest's external prerequisite
+        // (a paid Apple Developer Program + the App Attest capability) is in
+        // place; neither is touched by this pass.
+        let ownershipAdopter = PersonalAIRemoteBackupComposition.makeOwnershipAdopter(
+            appAttest: DeviceAppAttestProvider(),
+            attestKeyStore: KeychainAppAttestKeyStore()
         )
 
         return PersonalAIContainer(
@@ -150,7 +207,11 @@ struct PersonalAIContainer: Sendable {
             cloudService: cloudService,
             cloudEnvironment: environment,
             keyStore: keyStore,
-            ownerBox: ownerBox
+            ownerBox: ownerBox,
+            identityProvider: identityProvider,
+            recoveryKeyStore: recoveryKeyStore,
+            recoveryKeyManager: recoveryKeyManager,
+            ownershipAdopter: ownershipAdopter
         )
     }
 
@@ -169,7 +230,10 @@ struct PersonalAIContainer: Sendable {
                 cloudService: cloudService,
                 environment: cloudEnvironment,
                 keyStore: keyStore,
-                ownerBox: ownerBox
+                ownerBox: ownerBox,
+                identityProvider: identityProvider,
+                recoveryKeyManager: recoveryKeyManager,
+                ownershipAdopter: ownershipAdopter
             )
         )
     }
@@ -188,6 +252,14 @@ struct PersonalAICloudBundle: Sendable {
     var environment: PersonalCloudEnvironment
     var keyStore: SymmetricKeyStore
     var ownerBox: PersonalOwnerBox
+    /// Resolves / persists the canonical Personal AI owner id (device-stable in
+    /// V1). Defaulted so pre-recovery call sites keep compiling unchanged.
+    var identityProvider: any PersonalAIIdentityProviding = PersonalAIIdentityProvider()
+    var recoveryKeyManager: RecoveryKeyManager
+    /// R2 Durability V1 Stage 1 — `nil` when no remote backup endpoint is
+    /// configured (V1 default; always `nil` in a shipping build today).
+    /// Defaulted so pre-Stage-1 call sites keep compiling unchanged.
+    var ownershipAdopter: (any BackupOwnershipAdopting)? = nil
 
     func cloudDeleteAllData(ownerID: String) async throws {
         try await cloudService?.deleteAllData(ownerID: ownerID)

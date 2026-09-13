@@ -168,6 +168,29 @@ struct R2BackupStore: BackupStore {
         try await writeCatalog(catalog, tag: tag)
     }
 
+    /// Delete every object for `ownerID` **and** the catalog itself. The
+    /// authoritative account-wide purge is the Worker's `/delete-all` route
+    /// (it enumerates the whole `<ownerTag>/` prefix server-side); this
+    /// client path deletes each catalogued object then the catalog, so a
+    /// subsequent `listBackups` returns empty. Best-effort per object.
+    func deleteAllBackups(ownerID: String) async throws {
+        try ensureConfigured()
+        let tag = ownerTagger(ownerID)
+        let handles = (try? await loadCatalog(tag: tag).handles) ?? []
+        for handle in handles {
+            if let key = try? objectKey(tag, handle),
+               let del = try? await credentials.presign(.delete, key: key, ownerTag: tag) {
+                try? await transport.delete(del.url)
+            }
+        }
+        // Drop the catalog last — a reader only ever trusts the catalog, so
+        // once it is gone (or empty) nothing is restorable even if an object
+        // delete failed.
+        if let del = try? await credentials.presign(.delete, key: try catalogKey(tag), ownerTag: tag) {
+            try? await transport.delete(del.url)
+        }
+    }
+
     // MARK: catalog IO
 
     private func loadCatalog(tag: String) async throws -> Catalog {
