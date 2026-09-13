@@ -12,86 +12,61 @@ final class EvenAIUITests: XCTestCase {
         XCTAssertTrue(app.exists)
     }
 
-    /// Opens Settings and confirms the Account section renders one of its
-    /// two terminal states (signed-out prompt, or a signed-in identity)
-    /// once session restoration finishes — never stuck showing nothing.
-    /// Deliberately doesn't assert *which* state, since that depends on
-    /// whatever account this run's device identity already resolves to.
-    func testSettingsShowsAccountSection() throws {
+    /// **Auth-cleanup regression.** EvenAI's legacy account system targeted
+    /// a now-permanently-decommissioned backend (Railway) — every sign-in/
+    /// create-account attempt against it failed unconditionally, showing a
+    /// generic "Something went wrong" error for a feature that was never
+    /// required. Settings' Account section now shows a neutral, honest
+    /// state instead of inviting the user into that dead flow. This
+    /// replaces `testSettingsShowsAccountSection` / `testAuthWelcomeNavigation`,
+    /// which exercised the removed "Sign In or Create Account" → Welcome →
+    /// Login/SignUp navigation — that flow is no longer reachable from
+    /// normal UI, by design (see `SettingsView.accountSection`'s own doc
+    /// comment for what remains dormant-but-compiled underneath).
+    func testSettingsAccountSectionIsNeutralNotAuthPrompting() throws {
         let app = XCUIApplication()
         app.launch()
 
         app.buttons["Settings"].firstMatch.tap()
 
-        let signInButton = app.buttons["settings.signInButton"]
-        let signedInAccount = app.otherElements["settings.accountSignedIn"]
-        let resolved = signInButton.waitForExistence(timeout: 10) || signedInAccount.waitForExistence(timeout: 10)
-        XCTAssertTrue(resolved, "Account section must resolve to either a sign-in prompt or a signed-in identity")
+        // The neutral state is what's shown …
+        XCTAssertTrue(
+            app.staticTexts["settings.accountNotRequired"].waitForExistence(timeout: 10),
+            "Settings must show the neutral 'account not required' state"
+        )
+
+        // … and none of the legacy auth entry points are reachable from here.
+        XCTAssertFalse(app.buttons["settings.signInButton"].exists)
+        XCTAssertFalse(app.buttons["settings.signOutButton"].exists)
+        XCTAssertFalse(app.buttons["settings.deleteAccountButton"].exists)
+        XCTAssertFalse(app.buttons["settings.mergeButton"].exists)
+        XCTAssertFalse(app.buttons["settings.retrySessionButton"].exists)
+        XCTAssertFalse(app.otherElements["settings.accountLoading"].exists)
+        XCTAssertFalse(app.otherElements["settings.accountSignedIn"].exists)
     }
 
-    /// Full navigation smoke test through the auth flow: Settings → sign-in
-    /// prompt → Welcome → Create Account / Sign In, and back out via
-    /// Cancel. Skips itself if the account already has credentials (a
-    /// signed-in device has no "Sign In or Create Account" button to
-    /// start from) rather than failing on an assumption about device state.
-    func testAuthWelcomeNavigation() throws {
+    /// The rest of the app must be fully usable with the legacy account
+    /// system gone: Personal AI (Memory & Cloud, including Recovery Code)
+    /// is reachable from Settings with no sign-in detour anywhere in the
+    /// path.
+    func testPersonalAIReachableWithNoAccount() throws {
         let app = XCUIApplication()
         app.launch()
 
         app.buttons["Settings"].firstMatch.tap()
+        app.buttons["Personal AI"].firstMatch.tap()
+        XCTAssertTrue(app.buttons["Memory & Cloud"].waitForExistence(timeout: 10))
+        app.buttons["Memory & Cloud"].tap()
 
-        let signInButton = app.buttons["settings.signInButton"]
-        guard signInButton.waitForExistence(timeout: 10) else {
-            throw XCTSkip("Device already has a claimed account — nothing to sign into from here.")
-        }
-        signInButton.tap()
-
-        let createAccountButton = app.buttons["welcome.createAccountButton"]
-        let signInWelcomeButton = app.buttons["welcome.signInButton"]
-        XCTAssertTrue(createAccountButton.waitForExistence(timeout: 5))
-        XCTAssertTrue(signInWelcomeButton.exists)
-
-        signInWelcomeButton.tap()
-        let emailField = app.textFields["login.emailField"]
-        XCTAssertTrue(emailField.waitForExistence(timeout: 5))
-        XCTAssertTrue(app.buttons["login.submitButton"].exists)
-
-        // Sign In's submit button starts disabled until the form is valid.
-        XCTAssertFalse(app.buttons["login.submitButton"].isEnabled)
-
-        // Forgot Password opens its own explanatory sheet rather than
-        // doing nothing or crashing. Its "Done" button needs its own
-        // identifier, not a plain-label query: Settings' own "Done"
-        // button (this sheet's presenter) stays in the accessibility
-        // tree the whole time this sheet is on top of it, so
-        // `app.buttons["Done"]` matches both and is ambiguous —
-        // confirmed live, not theoretical, the first time this suite
-        // ever actually ran.
-        app.buttons["Forgot Password?"].tap()
-        XCTAssertTrue(app.staticTexts["Password Reset Isn't Available Yet"].waitForExistence(timeout: 5))
-        app.buttons["forgotPassword.doneButton"].tap()
-
-        // Back to Welcome, then over to Sign Up, confirming its fields
-        // render too. Scoped to the navigation bar by its actual title
-        // (`app.navigationBars["Sign In"]`), not a global
-        // `app.navigationBars.buttons.element(boundBy: 0)` — Settings'
-        // own navigation bar (this sheet's presenter) stays in the
-        // accessibility tree the whole time this sheet is on top of it,
-        // so an unscoped index-0 query can silently grab a button from
-        // the wrong navigation bar. Confirmed live: the first version of
-        // this test, written before this suite could actually run,
-        // picked the right element by luck in manual code review but not
-        // in practice.
-        app.navigationBars["Sign In"].buttons.element(boundBy: 0).tap()
-        createAccountButton.tap()
-        XCTAssertTrue(app.textFields["signup.emailField"].waitForExistence(timeout: 5))
-        XCTAssertTrue(app.buttons["signup.submitButton"].exists)
-        XCTAssertFalse(app.buttons["signup.submitButton"].isEnabled)
-
-        // Cancel closes the whole auth sheet, back to Settings — not just
-        // one navigation level.
-        app.navigationBars["Create Account"].buttons.element(boundBy: 0).tap()
-        app.buttons["welcome.cancelButton"].tap()
-        XCTAssertTrue(app.buttons["settings.signInButton"].waitForExistence(timeout: 5))
+        // "Create Recovery Code" (or the "Not set up" label it replaces
+        // once tapped) renders — Memory & Cloud never routes through a
+        // sign-in prompt to get here.
+        XCTAssertTrue(
+            app.staticTexts["Recovery Protection"].waitForExistence(timeout: 10)
+                || app.buttons["recovery.createCode"].waitForExistence(timeout: 2),
+            "Memory & Cloud must render its Recovery Protection section with no account"
+        )
+        XCTAssertFalse(app.buttons["settings.signInButton"].exists)
+        XCTAssertFalse(app.buttons["welcome.signInButton"].exists)
     }
 }
