@@ -17,6 +17,7 @@ import { keyIsInOwnerNamespace, ownerNamespacePrefix } from "./scope";
 import { checkAndRecordReplay } from "./replay";
 import { presignR2Url } from "./presign";
 import { selectAppAttestVerifier } from "./appAttest";
+import { selectAppleIdentityVerifier } from "./appleAuth";
 import { registerOwnershipKey, issueAdoptChallenge, confirmAdoption, resolveSession, AdoptError } from "./adopt";
 import type {
   Env,
@@ -334,10 +335,23 @@ async function handleAdoptChallenge(request: Request, env: Env): Promise<Respons
 }
 
 /// `POST /adopt/confirm` — the ONE route that grants namespace access to a
-/// new device. Requires BOTH a verified App Attest proof (genuine app
-/// instance) AND a Recovery-Code-v2-derived ownership signature verified
-/// against the namespace's REGISTERED public key (see `adopt.ts` for the
-/// full, ordered gate sequence). Neither proof alone is sufficient.
+/// new device. ALWAYS requires a verified App Attest proof (genuine app
+/// instance) — unconditionally, regardless of which ownership branch below
+/// is used. That App Attest proof must be paired with EXACTLY ONE of two
+/// independent, mutually sufficient ownership proofs (see `adopt.ts`'s
+/// `ConfirmInput`/`confirmAdoption` for the full, ordered gate sequence and
+/// the reasoning behind the OR, not AND):
+///
+///  - a Recovery-Code-v2-derived ownership signature verified against the
+///    namespace's REGISTERED public key (`ownershipPublicKey` +
+///    `ownershipProof`) — the original Stage-1 mechanism, unchanged; OR
+///  - a verified Sign-in-with-Apple identity token (`appleIdentityToken`)
+///    that maps, via `identityMapping.ts`, to exactly this `ownerTag` — new
+///    in this pass, and unavailable (`apple_identity_not_configured`) until
+///    `APPLE_EXPECTED_AUDIENCE` is configured, a later, separately-approved
+///    step (see `appleAuth.ts`).
+///
+/// Neither ownership proof alone, nor App Attest alone, is ever sufficient.
 async function handleAdoptConfirm(request: Request, env: Env): Promise<Response> {
   let body: AdoptConfirmRequestBody;
   try {
@@ -345,34 +359,50 @@ async function handleAdoptConfirm(request: Request, env: Env): Promise<Response>
   } catch {
     return json(errorBody("bad_request", "malformed JSON body"), 400);
   }
+  const hasRecoveryProof = typeof body?.ownershipPublicKey === "string" && typeof body?.ownershipProof === "string";
+  const hasAppleProof = typeof body?.appleIdentityToken === "string";
   if (
     !body ||
     typeof body.ownerTag !== "string" ||
     typeof body.challenge !== "string" ||
     typeof body.appAttestKeyID !== "string" ||
-    typeof body.ownershipPublicKey !== "string" ||
-    typeof body.ownershipProof !== "string"
+    !(hasRecoveryProof || hasAppleProof)
   ) {
-    return json(errorBody("bad_request", "ownerTag, challenge, appAttestKeyID, ownershipPublicKey, ownershipProof are required"), 400);
+    return json(
+      errorBody(
+        "bad_request",
+        "ownerTag, challenge, appAttestKeyID are required, plus EITHER (ownershipPublicKey and ownershipProof) OR appleIdentityToken"
+      ),
+      400
+    );
   }
 
   const verifier = selectAppAttestVerifier(env);
+  const appleVerifier = selectAppleIdentityVerifier(env);
   try {
-    const result = await confirmAdoption(env.OWNERSHIP_STATE, verifier, {
-      ownerTag: body.ownerTag,
-      challenge: body.challenge,
-      appAttestKeyID: body.appAttestKeyID,
-      appAttestAssertion: body.appAttestAssertion,
-      attestationObject: body.attestationObject,
-      ownershipPublicKey: body.ownershipPublicKey,
-      ownershipProof: body.ownershipProof,
-    });
+    const result = await confirmAdoption(
+      env.OWNERSHIP_STATE,
+      verifier,
+      {
+        ownerTag: body.ownerTag,
+        challenge: body.challenge,
+        appAttestKeyID: body.appAttestKeyID,
+        appAttestAssertion: body.appAttestAssertion,
+        attestationObject: body.attestationObject,
+        ownershipPublicKey: body.ownershipPublicKey,
+        ownershipProof: body.ownershipProof,
+        appleIdentityToken: body.appleIdentityToken,
+        appleNonce: body.appleNonce,
+      },
+      appleVerifier
+    );
 
     // Audit trail: hashes/identifiers/outcome only — never the assertion,
-    // the attestation object, the proof, the public key, or the session
-    // token (a live bearer credential; logging it would be equivalent to
-    // logging a password). ownerTag is already the salted, non-reversible
-    // tag, never the raw canonical user id.
+    // the attestation object, the proof, the public key, the Apple identity
+    // token, or the session token (a live bearer credential; logging any of
+    // these would be equivalent to logging a password). ownerTag is already
+    // the salted, non-reversible tag, never the raw canonical user id, and
+    // never an Apple subject identifier.
     console.log(
       JSON.stringify({ event: "adopt_confirm", ownerTag: result.ownerTag, outcome: "ok" })
     );
@@ -382,7 +412,7 @@ async function handleAdoptConfirm(request: Request, env: Env): Promise<Response>
   } catch (err) {
     if (err instanceof AdoptError) {
       console.log(JSON.stringify({ event: "adopt_confirm", outcome: "failed", code: err.code }));
-      const status = err.code === "challenge_replayed" ? 409 : 403;
+      const status = err.code === "challenge_replayed" ? 409 : err.code === "apple_identity_not_configured" ? 501 : 403;
       return json(errorBody(err.code, err.message), status);
     }
     throw err;

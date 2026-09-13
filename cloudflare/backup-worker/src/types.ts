@@ -94,6 +94,26 @@ export interface Env {
   // (which user) are different trust boundaries and must be independently
   // toggleable.
   ALLOW_DEV_ATTESTATION?: string;
+
+  // Sign-in-with-Apple identity verification (see appleAuth.ts) — the
+  // pre-membership Stage A/C/D/E work. Unset in this pass: the Apple
+  // convenience branch of /adopt/confirm stays unavailable
+  // (`selectAppleIdentityVerifier` returns `undefined`) until a real bundle
+  // id is wired here, a LATER, separately-approved step. Apple's JWKS
+  // endpoint itself needs no secret/account/paid membership — only this
+  // audience value needs configuring.
+  APPLE_EXPECTED_AUDIENCE?: string;
+
+  // DEV-ONLY: swaps AppleJWKSHttpProvider's real fetch for a fixed,
+  // env-supplied key set (see appleAuth.ts's StaticJWKSProvider), so
+  // /adopt/confirm's Apple branch can be exercised end to end with real
+  // JWT/RS256 cryptography and ZERO real network calls to Apple. Must never
+  // be "true" in a real deployment — mirrors ALLOW_DEV_ATTESTATION /
+  // ALLOW_DEV_IDENTITY exactly. A THIRD independent dev flag: Apple identity
+  // verification is a third, separate trust boundary from App Attest and
+  // from the legacy dev-identity path.
+  ALLOW_DEV_APPLE_JWKS?: string;
+  DEV_APPLE_JWKS_JSON?: string;
 }
 
 // MARK: - /adopt wire types — mirror
@@ -126,8 +146,13 @@ export interface AdoptConfirmRequestBody {
   appAttestAssertion?: string;
   /** base64 — present ONLY the first time a given App Attest key is used. */
   attestationObject?: string;
-  ownershipPublicKey: string; // base64
-  ownershipProof: string; // base64
+  /** Recovery-Code-v2 branch — both present together, or neither. */
+  ownershipPublicKey?: string; // base64
+  ownershipProof?: string; // base64
+  /** Apple convenience branch — mutually exclusive with the pair above; see
+   * adopt.ts's ConfirmInput doc comment for the exact OR-gate contract. */
+  appleIdentityToken?: string;
+  appleNonce?: string;
 }
 export interface AdoptConfirmResponseBody {
   token: string;

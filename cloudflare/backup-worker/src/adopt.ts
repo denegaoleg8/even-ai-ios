@@ -15,6 +15,9 @@
 
 import { verifyEd25519 } from "./appAttest";
 import type { AppAttestVerifying } from "./appAttest";
+import { resolveOpaqueOwnerID, canonicalAppleOwnerID } from "./identityMapping";
+import { deriveOwnerTagV1 } from "./ownerTag";
+import type { AppleIdentityVerifying } from "./appleAuth";
 
 const CHALLENGE_BYTES = 32;
 const CHALLENGE_TTL_SECONDS = 300; // matches the /presign grant TTL
@@ -88,14 +91,39 @@ export async function issueAdoptChallenge(
   return { challenge, expiresInSeconds: CHALLENGE_TTL_SECONDS };
 }
 
+/**
+ * The ownership proof is EXACTLY ONE of two independent, mutually
+ * sufficient branches — see `confirmAdoption`'s step 3 for the full
+ * reasoning:
+ *
+ *  - **Recovery-Code-v2 branch** (`ownershipPublicKey` + `ownershipProof`,
+ *    both present) — the original, unchanged Stage-1 mechanism.
+ *  - **Apple convenience branch** (`appleIdentityToken` present) — new in
+ *    this pass. NEVER a replacement for the branch above: a namespace with
+ *    no registered Recovery-Code-v2 key and no prior Apple-sub mapping has
+ *    nothing for the Apple branch to adopt into either (see
+ *    `resolveOpaqueOwnerID`'s doc comment) — this is the OR-gate the
+ *    architecture review specifies, not an AND, and not a priority order.
+ */
 export interface ConfirmInput {
   ownerTag: string;
   challenge: string;
   appAttestKeyID: string;
   appAttestAssertion?: string;
   attestationObject?: string;
-  ownershipPublicKey: string;
-  ownershipProof: string;
+  /** Recovery-Code-v2 branch. */
+  ownershipPublicKey?: string;
+  ownershipProof?: string;
+  /** Apple convenience branch. `appleNonce` should be the SAME challenge
+   * (base64), reused as the Apple identity token's expected `nonce` claim —
+   * this is what binds a presented Apple token to THIS specific, single-use
+   * adoption attempt, giving the Apple branch the same per-attempt replay
+   * protection App Attest already gets from `clientDataHash`. (How the iOS
+   * client arranges for the token's `nonce` claim to actually equal this
+   * value is Stage B's job — out of scope for this pass — this Worker only
+   * defines and checks the contract.) */
+  appleIdentityToken?: string;
+  appleNonce?: string;
 }
 
 export interface ConfirmResult {
@@ -108,11 +136,19 @@ export interface ConfirmResult {
  * `POST /adopt/confirm` — the one route that actually grants namespace
  * access. Every check below is a hard, ordered gate; the first failure wins
  * and nothing is bound/issued.
+ *
+ * `appleVerifier` is optional and independent of `verifier` (App Attest) —
+ * omit it (as every call site does until `APPLE_EXPECTED_AUDIENCE` is
+ * configured, a later step) to make the Apple branch of step 3 unavailable
+ * even if a caller supplies `appleIdentityToken`; this mirrors
+ * `BackupCredentialProviding`'s "absent means dormant" posture rather than
+ * silently accepting a token nothing can verify.
  */
 export async function confirmAdoption(
   kv: OwnershipKV,
   verifier: AppAttestVerifying,
-  input: ConfirmInput
+  input: ConfirmInput,
+  appleVerifier?: AppleIdentityVerifying
 ): Promise<ConfirmResult> {
   // 1. The challenge must be a LIVE, unconsumed one issued for THIS exact
   //    ownerTag — binds the proof to the namespace being claimed and closes
@@ -169,24 +205,60 @@ export async function confirmAdoption(
     await kv.put(attestedPubkeyKey(input.appAttestKeyID), toBase64(attestedPublicKey));
   }
 
-  // 3. Recovery-Code-v2 ownership proof — verified ONLY against the
-  //    REGISTERED public key for this ownerTag, never a self-asserted one a
-  //    caller invented on the spot. This is the step that makes "owner A
-  //    cannot adopt owner B's namespace" and "a forged / wrong-code proof
-  //    fails" both true: an attacker without A's recovery key can produce a
-  //    valid-*looking* keypair and a valid signature under IT, but that
-  //    public key will never match what A registered.
-  const registeredB64 = await kv.get(pubkeyKey(input.ownerTag));
-  if (registeredB64 === null) {
-    throw new AdoptError("owner_mismatch", "ownerTag has no registered ownership key — nothing to adopt into");
-  }
-  if (registeredB64 !== input.ownershipPublicKey) {
-    throw new AdoptError("owner_mismatch", "supplied ownership key does not match the registered one");
-  }
-  const message = concatBytes(OWNERSHIP_DOMAIN, challengeBytes, new TextEncoder().encode(input.ownerTag));
-  const proofOK = await verifyEd25519(fromBase64(registeredB64), fromBase64(input.ownershipProof), message);
-  if (!proofOK) {
-    throw new AdoptError("proof_invalid", "ownership proof did not verify");
+  // 3. Ownership proof — Recovery-Code-v2 branch OR Apple-identity branch.
+  //    Exactly one is evaluated (whichever the input shape selects); NEITHER
+  //    branch ever reads or mutates the other's state — two independent
+  //    doors into the same namespace, each gated on its own proof. This is
+  //    what makes "Apple identity MUST NOT override or replace Recovery
+  //    Code ownership" true by construction, not by convention.
+  if (input.ownershipPublicKey && input.ownershipProof) {
+    // Recovery-Code-v2 branch — UNCHANGED from Stage 1. Verified ONLY
+    // against the REGISTERED public key for this ownerTag, never a
+    // self-asserted one a caller invented on the spot. This is the step
+    // that makes "owner A cannot adopt owner B's namespace" and "a forged /
+    // wrong-code proof fails" both true: an attacker without A's recovery
+    // key can produce a valid-*looking* keypair and a valid signature under
+    // IT, but that public key will never match what A registered.
+    const registeredB64 = await kv.get(pubkeyKey(input.ownerTag));
+    if (registeredB64 === null) {
+      throw new AdoptError("owner_mismatch", "ownerTag has no registered ownership key — nothing to adopt into");
+    }
+    if (registeredB64 !== input.ownershipPublicKey) {
+      throw new AdoptError("owner_mismatch", "supplied ownership key does not match the registered one");
+    }
+    const message = concatBytes(OWNERSHIP_DOMAIN, challengeBytes, new TextEncoder().encode(input.ownerTag));
+    const proofOK = await verifyEd25519(fromBase64(registeredB64), fromBase64(input.ownershipProof), message);
+    if (!proofOK) {
+      throw new AdoptError("proof_invalid", "ownership proof did not verify");
+    }
+  } else if (input.appleIdentityToken) {
+    // Apple convenience branch — NEW. Requires its OWN verified proof (a
+    // real Apple identity token) and derives, never accepts on faith, which
+    // ownerTag that identity is allowed to claim — the caller's `ownerTag`
+    // is cross-checked against that derivation exactly like every other
+    // branch in this Worker treats a client-supplied ownerTag as intent
+    // only, never authority.
+    if (!appleVerifier) {
+      throw new AdoptError("apple_identity_not_configured", "Apple identity verification is not configured on this Worker");
+    }
+    let identity: { sub: string };
+    try {
+      identity = await appleVerifier.verify(input.appleIdentityToken, input.appleNonce);
+    } catch {
+      throw new AdoptError("proof_invalid", "Apple identity token did not verify");
+    }
+    const opaqueOwnerID = await resolveOpaqueOwnerID(kv, identity.sub);
+    const expectedOwnerTag = await deriveOwnerTagV1(canonicalAppleOwnerID(opaqueOwnerID));
+    if (expectedOwnerTag !== input.ownerTag) {
+      // Covers BOTH "this Apple identity has never been linked to this
+      // ownerTag" (cross-user adoption attempt) and "this Apple identity IS
+      // linked, but to a DIFFERENT ownerTag than the one claimed" (a
+      // conflicting/mistaken binding) — same error family the
+      // Recovery-Code-v2 branch already uses for an equivalent mismatch.
+      throw new AdoptError("owner_mismatch", "verified Apple identity does not map to the claimed ownerTag");
+    }
+  } else {
+    throw new AdoptError("proof_invalid", "no ownership proof supplied (neither Recovery-Code-v2 nor Apple identity)");
   }
 
   // 4. Every gate passed — issue a scoped, short-lived session. Not a
