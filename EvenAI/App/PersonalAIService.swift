@@ -59,6 +59,16 @@ final class PersonalAIService {
     /// fingerprint and two booleans.
     private(set) var recoveryProtection: PersonalAIRecoveryProtectionStatus = .notSignedIn
 
+    // MARK: Stage B — Sign in with Apple observable state
+    /// Drives the optional "Apple ID" row in the "Memory & Cloud" screen.
+    /// Never carries the identity token or any Apple-supplied email/name —
+    /// only the fact of linkage and, for `.linked`, the non-secret Apple
+    /// user id already safe to persist (see `AppleIdentityCredential`).
+    private(set) var appleIdentityStatus: PersonalAIAppleIdentityStatus = .unavailable
+    /// A short, user-facing reason the last Apple-linking action failed, or
+    /// `nil`. Never the token, never a raw `Error` description.
+    private(set) var appleIdentityError: String?
+
     /// True only when memory genuinely survives loss of this device.
     var cloudProvidesDurability: Bool { cloudEnvironment.providesDurability }
     /// Whether a real or simulated cloud service exists to sync against.
@@ -121,6 +131,7 @@ final class PersonalAIService {
             pendingSyncCount = state.pendingMutationCount
             isAuthenticated = cloud.ownerBox.ownerID != nil
             await refreshRecoveryProtection()
+            await refreshAppleIdentityStatus()
             // A device that authenticated but has no local data yet → pull
             // the whole Personal AI down before showing an empty chat.
             if state.needsCloudRestore, isAuthenticated, cloudSyncEnabled, hasCloudService {
@@ -467,6 +478,143 @@ final class PersonalAIService {
         messages = await conversationStore.loadConversation(id: id)
         memoryEnabled = await store.isMemoryEnabledGlobally()
         await refreshRecoveryProtection()
+    }
+
+    // MARK: - Stage B — Sign in with Apple (OPTIONAL identity-linking convenience)
+    //
+    // Every method here is additive and never on the hot path of Chat,
+    // memory, G2, Live Translation, or Recovery Code v2 — none of those call
+    // anything in this section, and nothing here is called except from an
+    // explicit user action in the "Memory & Cloud" screen (see
+    // `refreshAppleIdentityStatus`'s one exception: called from `open()`,
+    // background/best-effort, never blocking).
+
+    /// Recompute `appleIdentityStatus` from the device's link store + a live
+    /// credential-state check. Safe to call on every `open()` — never blocks
+    /// app usability while it resolves (mirrors `refreshRecoveryProtection`'s
+    /// posture exactly).
+    func refreshAppleIdentityStatus() async {
+        guard let cloud else { appleIdentityStatus = .unavailable; return }
+        guard await cloud.appleIdentityAuthenticator.isAvailable() else {
+            appleIdentityStatus = .unavailable
+            return
+        }
+        guard let linkedID = cloud.appleIdentityStore.linkedAppleUserID() else {
+            appleIdentityStatus = .notLinked
+            return
+        }
+        switch await cloud.appleIdentityAuthenticator.credentialState(forUserID: linkedID) {
+        case .authorized:
+            appleIdentityStatus = .linked(appleUserID: linkedID)
+        case .revoked, .notFound, .transferred:
+            appleIdentityStatus = .credentialRevoked
+        }
+    }
+
+    /// **Link this device's Apple ID to its existing owner identity.**
+    /// Explicit user action only — never automatic, never on launch.
+    ///
+    /// LINKS to the existing `cloud.ownerBox.ownerID`; never replaces it.
+    /// The Worker independently derives which `ownerTag` the verified Apple
+    /// identity maps to (see `identityMapping.ts`) and rejects the request
+    /// (`identityConflict`) if that does not match this device's own
+    /// `ownerTag` — this method never silently adopts a different owner
+    /// identity, and never touches Recovery Code v2 in any way.
+    @discardableResult
+    func linkAppleIdentity() async -> Bool {
+        appleIdentityError = nil
+        guard let cloud else {
+            appleIdentityError = "Personal AI Cloud isn't available in this build."
+            return false
+        }
+        guard await cloud.appleIdentityAuthenticator.isAvailable() else {
+            appleIdentityError = "Sign in with Apple isn't available on this device yet."
+            DiagnosticTrace.log("PERSONAL_AI_APPLE_ID", "link outcome=failed reason=notConfigured")
+            return false
+        }
+        guard let linkingClient = cloud.ownershipAdopter else {
+            appleIdentityError = "Remote backup isn't set up yet."
+            DiagnosticTrace.log("PERSONAL_AI_APPLE_ID", "link outcome=failed reason=remoteUnavailable")
+            return false
+        }
+        guard let ownerID = cloud.ownerBox.ownerID, !ownerID.isEmpty else {
+            appleIdentityError = "Couldn't establish this device's Personal AI identity. Unlock the device and try again."
+            return false
+        }
+        let ownerTag = BackupOwnerTag.tag(ownerID)
+
+        do {
+            // Step 1: a fresh, single-use challenge — used as BOTH the
+            // Sign-in-with-Apple nonce and (unmodified) the value later
+            // sent back to the Worker, so the resulting identity token is
+            // bound to THIS exact attempt (see `beginAppleIdentityAdoption`'s
+            // own doc comment).
+            let challenge = try await linkingClient.beginAppleIdentityAdoption(ownerTag: ownerTag)
+
+            // Step 2: the interactive Apple sheet. `credential.identityToken`
+            // lives only in this local `let` for the remainder of this
+            // function — never logged, never assigned to a stored property.
+            let credential = try await cloud.appleIdentityAuthenticator.requestSignIn(nonce: challenge)
+
+            // Step 3: complete adoption. A mismatch here means the verified
+            // Apple identity maps to a DIFFERENT ownerTag than this device's
+            // own — an explicit conflict, never auto-resolved (see this
+            // method's own doc comment).
+            _ = try await linkingClient.adoptWithAppleIdentity(ownerTag: ownerTag, challenge: challenge, identityToken: credential.identityToken)
+
+            cloud.appleIdentityStore.setLinkedAppleUserID(credential.appleUserID)
+            DiagnosticTrace.log("PERSONAL_AI_APPLE_ID", "link outcome=ok")
+            await refreshAppleIdentityStatus()
+            return true
+        } catch let error as AppleIdentityError {
+            appleIdentityError = Self.userFacingMessage(for: error)
+            DiagnosticTrace.log("PERSONAL_AI_APPLE_ID", "link outcome=failed reason=\(error)")
+            return false
+        } catch let error as BackupOwnershipError {
+            let mapped = Self.mapWorkerError(error)
+            appleIdentityError = Self.userFacingMessage(for: mapped)
+            DiagnosticTrace.log("PERSONAL_AI_APPLE_ID", "link outcome=failed reason=\(mapped)")
+            return false
+        } catch {
+            appleIdentityError = "Couldn't link your Apple ID right now. Try again later."
+            DiagnosticTrace.log("PERSONAL_AI_APPLE_ID", "link outcome=failed reason=unknown errorType=\(type(of: error))")
+            return false
+        }
+    }
+
+    /// Forgets the local Apple link. Never touches Recovery Code v2, the
+    /// recovery key cache, `cloud.ownerBox.ownerID`, or any local Personal
+    /// AI data — unlinking Apple changes nothing about which namespace this
+    /// device's data belongs to.
+    func unlinkAppleIdentity() async {
+        guard let cloud else { return }
+        cloud.appleIdentityStore.clear()
+        await refreshAppleIdentityStatus()
+    }
+
+    private static func mapWorkerError(_ error: BackupOwnershipError) -> AppleIdentityError {
+        switch error {
+        case .attestationUnsupported: return .appAttestUnavailable
+        case .attestationFailed, .assertionFailed: return .appAttestUnavailable
+        case .ownerMismatch: return .identityConflict
+        case .proofInvalid, .challengeExpired, .challengeReplayed: return .workerRejectedIdentity
+        case .notConfigured: return .remoteUnavailable
+        case .network: return .workerRejectedIdentity
+        }
+    }
+
+    private static func userFacingMessage(for error: AppleIdentityError) -> String {
+        switch error {
+        case .userCancelled: return "" // no message — treated as a silent no-op by the caller UI
+        case .credentialRevoked: return "Your Apple ID link needs to be renewed."
+        case .authorizationFailed: return "Couldn't sign in with Apple right now. Try again."
+        case .missingIdentityToken, .malformedCredential: return "Couldn't sign in with Apple right now. Try again."
+        case .workerRejectedIdentity: return "Couldn't verify with Apple right now. Try again later."
+        case .identityConflict: return "This Apple ID is linked to a different Personal AI than the one on this device."
+        case .remoteUnavailable: return "Remote backup isn't set up yet."
+        case .appAttestUnavailable: return "This device can't be verified yet. Try again later."
+        case .notConfigured: return "Sign in with Apple isn't available on this device yet."
+        }
     }
 
     /// **Delete cloud backup.** Removes every off-device backup for the

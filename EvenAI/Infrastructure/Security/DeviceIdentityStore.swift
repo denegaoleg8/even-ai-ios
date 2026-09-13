@@ -294,3 +294,75 @@ final class InMemoryAppAttestKeyStore: AppAttestKeyStoring, @unchecked Sendable 
     func markAttested() { lock.lock(); attested = true; lock.unlock() }
     func clear() { lock.lock(); keyID = nil; attested = false; lock.unlock() }
 }
+
+// MARK: - Sign in with Apple identity (Stage B)
+
+/// Persists the ONE thing Stage B ever needs to remember about a linked
+/// Apple identity: Apple's own stable, opaque subject identifier
+/// (`AppleIdentityCredential.appleUserID`). Never the identity token, never
+/// an email, never a display name — see `AppleIdentityCredential`'s own doc
+/// comment. `nil` means "not linked", the default, unremarkable state.
+protocol AppleIdentityStoring: Sendable {
+    func linkedAppleUserID() -> String?
+    func setLinkedAppleUserID(_ appleUserID: String)
+    /// Forgets the link (user-initiated "Unlink", or a detected revocation).
+    /// Never touches Recovery Code v2, the recovery key cache, or
+    /// `CanonicalOwnerStoring` — unlinking Apple never changes which
+    /// namespace this device's local data belongs to.
+    func clear()
+}
+
+struct KeychainAppleIdentityStore: AppleIdentityStoring {
+    private let service = "com.evenai.personalai.apple-identity"
+    private let account = "linked-apple-user-id"
+
+    func linkedAppleUserID() -> String? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+        ]
+        var result: AnyObject?
+        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
+              let data = result as? Data,
+              let value = String(data: data, encoding: .utf8),
+              !value.isEmpty else { return nil }
+        return value
+    }
+
+    func setLinkedAppleUserID(_ appleUserID: String) {
+        let base: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+        ]
+        SecItemDelete(base as CFDictionary)
+        var attributes = base
+        attributes[kSecValueData as String] = Data(appleUserID.utf8)
+        attributes[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        SecItemAdd(attributes as CFDictionary, nil)
+    }
+
+    func clear() {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+        ]
+        SecItemDelete(query as CFDictionary)
+    }
+}
+
+/// In-memory store for tests / previews.
+final class InMemoryAppleIdentityStore: AppleIdentityStoring, @unchecked Sendable {
+    private let lock = NSLock()
+    private var appleUserID: String?
+
+    init(_ appleUserID: String? = nil) { self.appleUserID = appleUserID }
+
+    func linkedAppleUserID() -> String? { lock.lock(); defer { lock.unlock() }; return appleUserID }
+    func setLinkedAppleUserID(_ appleUserID: String) { lock.lock(); self.appleUserID = appleUserID; lock.unlock() }
+    func clear() { lock.lock(); appleUserID = nil; lock.unlock() }
+}

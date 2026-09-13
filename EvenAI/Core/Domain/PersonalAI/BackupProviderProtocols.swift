@@ -296,6 +296,33 @@ protocol BackupOwnershipAdopting: Sendable {
     /// Recovery-Code-v2 ownership of `ownerTag`, and receive a scoped,
     /// short-lived session usable for subsequent backup operations.
     func adopt(ownerTag: String, recoveryKey: PersonalAIRecoveryKey) async throws -> BackupAuthorizationSession
+
+    // MARK: - Stage B: Sign in with Apple convenience branch
+    //
+    // Independent, optional SECOND door into the SAME `ownerTag` namespace
+    // `adopt(ownerTag:recoveryKey:)` already opens — never a replacement for
+    // it, and never sufficient on its own without also passing the SAME
+    // App-Attest gate that branch requires. See the architecture review's
+    // Section 5 trust split and `adopt.ts`'s server-side OR-gate
+    // (pre-membership-apple-identity checkpoint), which this pair of
+    // methods is the iOS-side counterpart to.
+
+    /// Step 1 of 2. Fetches a fresh, single-use adoption challenge for
+    /// `ownerTag` — the SAME challenge shape `adopt(ownerTag:recoveryKey:)`
+    /// uses internally, returned here (base64) so the caller can pass it as
+    /// BOTH the Sign-in-with-Apple request's nonce (so the resulting
+    /// identity token's `nonce` claim matches) AND, unchanged, as
+    /// `adoptWithAppleIdentity`'s `challenge` argument — the same value,
+    /// used exactly once, end to end.
+    func beginAppleIdentityAdoption(ownerTag: String) async throws -> String
+
+    /// Step 2 of 2. Completes adoption using a verified Sign-in-with-Apple
+    /// `identityToken` (from `AppleIdentityAuthenticating.requestSignIn`)
+    /// as the ownership proof, paired with an App-Attest proof this method
+    /// generates internally exactly like `adopt(ownerTag:recoveryKey:)`
+    /// does. `challenge` MUST be the exact, unmodified value
+    /// `beginAppleIdentityAdoption` returned for this same attempt.
+    func adoptWithAppleIdentity(ownerTag: String, challenge: String, identityToken: String) async throws -> BackupAuthorizationSession
 }
 
 enum BackupCredentialError: Error, Equatable, Sendable {

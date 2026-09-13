@@ -930,6 +930,16 @@ actor FakeOwnershipAdopter: BackupOwnershipAdopting {
     func adopt(ownerTag: String, recoveryKey: PersonalAIRecoveryKey) async throws -> BackupAuthorizationSession {
         throw BackupOwnershipError.notConfigured   // not exercised by these tests
     }
+
+    // Stage B (Sign in with Apple) — not exercised by these Recovery-Code-v2
+    // tests; see AppleIdentityLinkingTests.swift's own dedicated fake for
+    // full Apple-branch coverage.
+    func beginAppleIdentityAdoption(ownerTag: String) async throws -> String {
+        throw BackupOwnershipError.notConfigured
+    }
+    func adoptWithAppleIdentity(ownerTag: String, challenge: String, identityToken: String) async throws -> BackupAuthorizationSession {
+        throw BackupOwnershipError.notConfigured
+    }
 }
 
 // MARK: - Recovery Code v2 — encode / decode / tamper

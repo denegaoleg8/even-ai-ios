@@ -71,6 +71,19 @@ struct PersonalAIContainer: Sendable {
     /// ownership key (when a recovery code is created) is always best-effort
     /// and never blocks or fails local recovery-code creation.
     let ownershipAdopter: (any BackupOwnershipAdopting)?
+    /// Stage B — Sign in with Apple (iOS seam). **Always constructed**, with
+    /// the REAL `AuthenticationServices`-backed conformer — mirrors
+    /// `DeviceAppAttestProvider`'s always-constructed-but-runtime-dormant
+    /// pattern: `isAvailable()` reports `false` until the Sign in with Apple
+    /// capability is configured (a later, separately-approved step). Local
+    /// chat/memory/G2/translation/recovery have ZERO dependency on this —
+    /// it is only ever read from the new "Memory & Cloud" Apple-identity
+    /// section and `PersonalAIService.linkAppleIdentity()`.
+    let appleIdentityAuthenticator: any AppleIdentityAuthenticating
+    /// Persists the ONE non-secret fact Stage B needs across relaunches:
+    /// which Apple user id (if any) is currently linked. Never the identity
+    /// token — see `AppleIdentityStoring`'s own doc comment.
+    let appleIdentityStore: any AppleIdentityStoring
 
     /// Production. No external cloud provider — local-only, honestly labelled.
     /// A developer build launched with `-EvenAISimulatedCloud` gets the
@@ -176,6 +189,15 @@ struct PersonalAIContainer: Sendable {
             attestKeyStore: KeychainAppAttestKeyStore()
         )
 
+        // Stage B — Sign in with Apple. Always the real adapter (dormant
+        // until the capability exists, exactly like `DeviceAppAttestProvider`
+        // above) and the real Keychain-backed link store. Never gated on
+        // `configuredWorkerEndpoint` the way `ownershipAdopter` is — the
+        // LOCAL authenticator's availability is a device/OS capability
+        // question, independent of whether a Worker is deployed.
+        let appleIdentityAuthenticator = DeviceAppleIdentityAuthenticator()
+        let appleIdentityStore: any AppleIdentityStoring = KeychainAppleIdentityStore()
+
         return PersonalAIContainer(
             memoryStore: memoryStore,
             conversationStore: conversationStore,
@@ -211,7 +233,9 @@ struct PersonalAIContainer: Sendable {
             identityProvider: identityProvider,
             recoveryKeyStore: recoveryKeyStore,
             recoveryKeyManager: recoveryKeyManager,
-            ownershipAdopter: ownershipAdopter
+            ownershipAdopter: ownershipAdopter,
+            appleIdentityAuthenticator: appleIdentityAuthenticator,
+            appleIdentityStore: appleIdentityStore
         )
     }
 
@@ -233,7 +257,9 @@ struct PersonalAIContainer: Sendable {
                 ownerBox: ownerBox,
                 identityProvider: identityProvider,
                 recoveryKeyManager: recoveryKeyManager,
-                ownershipAdopter: ownershipAdopter
+                ownershipAdopter: ownershipAdopter,
+                appleIdentityAuthenticator: appleIdentityAuthenticator,
+                appleIdentityStore: appleIdentityStore
             )
         )
     }
@@ -260,6 +286,12 @@ struct PersonalAICloudBundle: Sendable {
     /// configured (V1 default; always `nil` in a shipping build today).
     /// Defaulted so pre-Stage-1 call sites keep compiling unchanged.
     var ownershipAdopter: (any BackupOwnershipAdopting)? = nil
+    /// Stage B — Sign in with Apple. Defaulted so pre-Stage-B call sites
+    /// (test harnesses that construct `PersonalAICloudBundle` directly)
+    /// keep compiling unchanged; `PersonalAIContainer.live`/`.make` always
+    /// supply the real values.
+    var appleIdentityAuthenticator: any AppleIdentityAuthenticating = DeviceAppleIdentityAuthenticator()
+    var appleIdentityStore: any AppleIdentityStoring = InMemoryAppleIdentityStore()
 
     func cloudDeleteAllData(ownerID: String) async throws {
         try await cloudService?.deleteAllData(ownerID: ownerID)

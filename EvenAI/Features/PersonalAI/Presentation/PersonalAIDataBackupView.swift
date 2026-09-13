@@ -23,6 +23,9 @@ struct PersonalAIDataBackupView: View {
     @State private var recoveryCodeInput = ""
     @State private var recoveryMessage: String?
 
+    // Stage B — Sign in with Apple
+    @State private var appleIdentityMessage: String?
+
     /// SwiftUI reliably presents only ONE `.sheet` per view. The recovery-code
     /// sheet and the export-share sheet are therefore driven by this single
     /// enum + one `.sheet(item:)` — two separate `.sheet` modifiers on the
@@ -48,6 +51,7 @@ struct PersonalAIDataBackupView: View {
             if env != .notConfigured { syncSection }
             if env != .notConfigured { statusSection }
             recoveryProtectionSection
+            if personalAI.appleIdentityStatus != .unavailable { appleIdentitySection }
             exportSection
             backupSection
             dangerSection
@@ -105,6 +109,9 @@ struct PersonalAIDataBackupView: View {
         .alert("Recovery", isPresented: Binding(get: { recoveryMessage != nil }, set: { if !$0 { recoveryMessage = nil } })) {
             Button("OK", role: .cancel) {}
         } message: { Text(recoveryMessage ?? "") }
+        .alert("Apple ID", isPresented: Binding(get: { appleIdentityMessage != nil }, set: { if !$0 { appleIdentityMessage = nil } })) {
+            Button("OK", role: .cancel) {}
+        } message: { Text(appleIdentityMessage ?? "") }
         .fileImporter(isPresented: $isImporting, allowedContentTypes: [.json]) { result in
             guard case .success(let url) = result else { return }
             Task {
@@ -263,6 +270,68 @@ struct PersonalAIDataBackupView: View {
         case .backupUnreadable: return "The backup could not be read. It may be incomplete or damaged."
         case .notSignedIn: return "Personal AI isn't ready yet. Try again in a moment."
         }
+    }
+
+    // MARK: Stage B — Sign in with Apple (optional identity-linking convenience)
+    //
+    // Hidden entirely (never shown greyed-out, never an error) whenever
+    // `personalAI.appleIdentityStatus == .unavailable` — see this file's
+    // `body`. Never implies Apple sign-in is required: the wording always
+    // frames it as an optional convenience layered on top of Recovery Code,
+    // never a replacement for it. Never resurrects "Create Account"/"Sign
+    // In" — this is a materially different action (linking an already-usable
+    // app's backup identity), with no shared copy or identifiers with the
+    // removed legacy auth screens.
+
+    @ViewBuilder private var appleIdentitySection: some View {
+        Section {
+            switch personalAI.appleIdentityStatus {
+            case .unavailable:
+                EmptyView() // never reached — the section itself is hidden
+            case .notLinked:
+                LabeledContent("Apple ID", value: "Not linked")
+                linkAppleIDButton
+            case .linked:
+                LabeledContent("Apple ID") {
+                    Label("Linked", systemImage: "checkmark.circle")
+                        .foregroundStyle(.green)
+                        .labelStyle(.titleAndIcon)
+                }
+                Button(role: .destructive) {
+                    Task { await personalAI.unlinkAppleIdentity() }
+                } label: {
+                    Label("Unlink Apple ID", systemImage: "xmark.circle")
+                }
+                .disabled(busy)
+                .accessibilityIdentifier("appleIdentity.unlink")
+            case .credentialRevoked:
+                LabeledContent("Apple ID") {
+                    Label("Needs renewing", systemImage: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                        .labelStyle(.titleAndIcon)
+                }
+                linkAppleIDButton
+            }
+        } header: {
+            Text("Apple ID")
+        } footer: {
+            Text("Linking your Apple ID makes it easier to reconnect on a new iPhone. Your recovery code still works on its own and is required if you ever lose access to your Apple ID.")
+        }
+    }
+
+    @ViewBuilder private var linkAppleIDButton: some View {
+        Button {
+            Task {
+                busy = true
+                _ = await personalAI.linkAppleIdentity()
+                if let error = personalAI.appleIdentityError, !error.isEmpty { appleIdentityMessage = error }
+                busy = false
+            }
+        } label: {
+            Label("Link Apple ID", systemImage: "apple.logo")
+        }
+        .disabled(busy)
+        .accessibilityIdentifier("appleIdentity.link")
     }
 
     @ViewBuilder private var exportSection: some View {

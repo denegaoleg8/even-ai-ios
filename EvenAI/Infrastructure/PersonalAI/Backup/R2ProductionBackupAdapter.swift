@@ -215,8 +215,13 @@ struct WorkerOwnershipAdoptionClient: BackupOwnershipAdopting {
         var appAttestKeyID: String
         var appAttestAssertion: String?  // base64 — present once a key is attested
         var attestationObject: String?   // base64 — present ONLY on first-ever use of a key
-        var ownershipPublicKey: String   // base64
-        var ownershipProof: String       // base64
+        /// Recovery-Code-v2 branch — both present together, or neither.
+        var ownershipPublicKey: String?  // base64
+        var ownershipProof: String?      // base64
+        /// Apple convenience branch (Stage B) — mutually exclusive with the
+        /// pair above; see `BackupOwnershipAdopting.adoptWithAppleIdentity`.
+        var appleIdentityToken: String?
+        var appleNonce: String?
     }
     private struct ConfirmResponseBody: Decodable {
         var token: String
@@ -244,6 +249,124 @@ struct WorkerOwnershipAdoptionClient: BackupOwnershipAdopting {
     }
 
     func adopt(ownerTag: String, recoveryKey: PersonalAIRecoveryKey) async throws -> BackupAuthorizationSession {
+        // Fail closed BEFORE any network call — a device that cannot use
+        // App Attest at all must never even fetch a challenge.
+        guard await appAttest.isSupported() else { throw BackupOwnershipError.attestationUnsupported }
+
+        let challengeResponse = try await fetchChallenge(ownerTag: ownerTag)
+        guard let challenge = Data(base64Encoded: challengeResponse.challenge) else {
+            throw BackupOwnershipError.proofInvalid
+        }
+        let proof = try await performAppAttestProof(challenge: challenge)
+
+        // Prove Recovery-Code-v2 ownership — locally derive the
+        // deterministic ownership keypair and sign the SAME challenge,
+        // bound to this exact ownerTag. Neither the raw code nor the raw
+        // recovery key is ever read by anything past this point.
+        let ownershipPublicKey = RecoveryOwnershipKey.publicKeyData(for: recoveryKey)
+        let ownershipProof = RecoveryOwnershipKey.signAdoption(challenge: challenge, ownerTag: ownerTag, recoveryKey: recoveryKey)
+
+        let confirmBody = ConfirmRequestBody(
+            ownerTag: ownerTag,
+            challenge: challengeResponse.challenge,
+            appAttestKeyID: proof.appAttestKeyID,
+            appAttestAssertion: proof.assertionB64,
+            attestationObject: proof.attestationObjectB64,
+            ownershipPublicKey: ownershipPublicKey.base64EncodedString(),
+            ownershipProof: ownershipProof.base64EncodedString(),
+            appleIdentityToken: nil,
+            appleNonce: nil
+        )
+        let confirmed = try await post(path: "adopt/confirm", body: confirmBody, as: ConfirmResponseBody.self, bearer: nil)
+        // The Worker verified the attestation/assertion for real — only now
+        // is it safe to remember this key as attested.
+        if proof.needsAttestation { attestKeyStore.markAttested() }
+
+        return BackupAuthorizationSession(
+            token: confirmed.token,
+            ownerTag: confirmed.ownerTag,
+            expiresAt: Date().addingTimeInterval(confirmed.expiresInSeconds)
+        )
+    }
+
+    // MARK: - Stage B: Sign in with Apple convenience branch
+
+    func beginAppleIdentityAdoption(ownerTag: String) async throws -> String {
+        // Fail closed BEFORE any network call or Sign-in-with-Apple prompt —
+        // never make the user go through the interactive Apple sheet only
+        // to fail afterward because this device cannot use App Attest at all.
+        guard await appAttest.isSupported() else { throw BackupOwnershipError.attestationUnsupported }
+        // Just the challenge fetch — the caller uses this SAME value as the
+        // Sign-in-with-Apple request's nonce before calling
+        // `adoptWithAppleIdentity` with it. No further App Attest work
+        // happens yet; that runs once, in `adoptWithAppleIdentity`, so it is
+        // never duplicated across the two steps.
+        return try await fetchChallenge(ownerTag: ownerTag).challenge
+    }
+
+    func adoptWithAppleIdentity(ownerTag: String, challenge challengeB64: String, identityToken: String) async throws -> BackupAuthorizationSession {
+        guard await appAttest.isSupported() else { throw BackupOwnershipError.attestationUnsupported }
+        guard let challenge = Data(base64Encoded: challengeB64) else {
+            throw BackupOwnershipError.proofInvalid
+        }
+        let proof = try await performAppAttestProof(challenge: challenge)
+
+        // The Apple identity token is the ownership proof here — never the
+        // recovery key, never App Attest alone. `appleNonce` is the SAME
+        // challenge (base64) the caller already used as the Sign-in-with-
+        // Apple nonce, so the Worker's `AppleJWTVerifier` can confirm the
+        // token's own `nonce` claim matches THIS exact adoption attempt.
+        let confirmBody = ConfirmRequestBody(
+            ownerTag: ownerTag,
+            challenge: challengeB64,
+            appAttestKeyID: proof.appAttestKeyID,
+            appAttestAssertion: proof.assertionB64,
+            attestationObject: proof.attestationObjectB64,
+            ownershipPublicKey: nil,
+            ownershipProof: nil,
+            appleIdentityToken: identityToken,
+            appleNonce: challengeB64
+        )
+        let confirmed = try await post(path: "adopt/confirm", body: confirmBody, as: ConfirmResponseBody.self, bearer: nil)
+        if proof.needsAttestation { attestKeyStore.markAttested() }
+
+        return BackupAuthorizationSession(
+            token: confirmed.token,
+            ownerTag: confirmed.ownerTag,
+            expiresAt: Date().addingTimeInterval(confirmed.expiresInSeconds)
+        )
+    }
+
+    // MARK: - shared helpers (challenge fetch + App Attest proof)
+
+    private func fetchChallenge(ownerTag: String) async throws -> ChallengeResponseBody {
+        do {
+            return try await post(
+                path: "adopt/challenge",
+                body: ChallengeRequestBody(ownerTag: ownerTag),
+                as: ChallengeResponseBody.self,
+                bearer: nil
+            )
+        } catch let e as BackupOwnershipError {
+            throw e
+        } catch {
+            throw BackupOwnershipError.network
+        }
+    }
+
+    private struct AppAttestProofResult {
+        var appAttestKeyID: String
+        var assertionB64: String?
+        var attestationObjectB64: String?
+        var needsAttestation: Bool
+    }
+
+    /// Shared by both `adopt(ownerTag:recoveryKey:)` and
+    /// `adoptWithAppleIdentity(ownerTag:challenge:identityToken:)` — App
+    /// Attest legitimacy is proven identically regardless of which
+    /// ownership-proof branch is in use; only step 3 (the ownership proof
+    /// itself) ever differs between the two.
+    private func performAppAttestProof(challenge: Data) async throws -> AppAttestProofResult {
         // 1. Ensure App Attest support up front — fail closed immediately,
         //    never attempt a network round trip a device cannot complete.
         guard await appAttest.isSupported() else { throw BackupOwnershipError.attestationUnsupported }
@@ -262,28 +385,10 @@ struct WorkerOwnershipAdoptionClient: BackupOwnershipAdopting {
             attestKeyStore.setCurrentKeyID(keyID)
         }
         let needsAttestation = !attestKeyStore.isAttested()
-
-        // 3. Fresh single-use challenge, bound to the claimed ownerTag.
-        let challengeResponse: ChallengeResponseBody
-        do {
-            challengeResponse = try await post(
-                path: "adopt/challenge",
-                body: ChallengeRequestBody(ownerTag: ownerTag),
-                as: ChallengeResponseBody.self,
-                bearer: nil
-            )
-        } catch let e as BackupOwnershipError {
-            throw e
-        } catch {
-            throw BackupOwnershipError.network
-        }
-        guard let challenge = Data(base64Encoded: challengeResponse.challenge) else {
-            throw BackupOwnershipError.proofInvalid
-        }
         let clientDataHash = Data(SHA256.hash(data: challenge))
 
-        // 4. Prove App Attest legitimacy — a one-time attestation if this key
-        //    has never been attested, else a cheap per-request assertion.
+        // 3. Prove App Attest legitimacy — a one-time attestation if this
+        //    key has never been attested, else a cheap per-request assertion.
         var attestationObjectB64: String?
         var assertionB64: String?
         do {
@@ -298,31 +403,11 @@ struct WorkerOwnershipAdoptionClient: BackupOwnershipAdopting {
             throw BackupOwnershipError.attestationFailed
         }
 
-        // 5. Prove Recovery-Code-v2 ownership — locally derive the
-        //    deterministic ownership keypair and sign the SAME challenge,
-        //    bound to this exact ownerTag. Neither the raw code nor the raw
-        //    recovery key is ever read by anything past this point.
-        let ownershipPublicKey = RecoveryOwnershipKey.publicKeyData(for: recoveryKey)
-        let ownershipProof = RecoveryOwnershipKey.signAdoption(challenge: challenge, ownerTag: ownerTag, recoveryKey: recoveryKey)
-
-        let confirmBody = ConfirmRequestBody(
-            ownerTag: ownerTag,
-            challenge: challengeResponse.challenge,
+        return AppAttestProofResult(
             appAttestKeyID: keyID.value,
-            appAttestAssertion: assertionB64,
-            attestationObject: attestationObjectB64,
-            ownershipPublicKey: ownershipPublicKey.base64EncodedString(),
-            ownershipProof: ownershipProof.base64EncodedString()
-        )
-        let confirmed = try await post(path: "adopt/confirm", body: confirmBody, as: ConfirmResponseBody.self, bearer: nil)
-        // The Worker verified the attestation/assertion for real — only now
-        // is it safe to remember this key as attested.
-        if needsAttestation { attestKeyStore.markAttested() }
-
-        return BackupAuthorizationSession(
-            token: confirmed.token,
-            ownerTag: confirmed.ownerTag,
-            expiresAt: Date().addingTimeInterval(confirmed.expiresInSeconds)
+            assertionB64: assertionB64,
+            attestationObjectB64: attestationObjectB64,
+            needsAttestation: needsAttestation
         )
     }
 
