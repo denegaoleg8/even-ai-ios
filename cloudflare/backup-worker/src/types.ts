@@ -95,6 +95,29 @@ export interface Env {
   // toggleable.
   ALLOW_DEV_ATTESTATION?: string;
 
+  // Production App Attest verification (see appAttest.ts /
+  // appAttestVerification.ts) — the App Attest "application identifier"
+  // Apple's authData.rpIdHash is checked against, in the exact form Apple
+  // defines: "<TeamID>.<BundleID>". Unset in this pass: `ProductionAppAttestVerifier`
+  // is real, complete verification code, but stays functionally inert
+  // (fails closed on every call) until this is configured — a real Team ID
+  // does not exist until Apple Developer Program enrollment (a LATER,
+  // separately-approved, paid step). Never hardcoded here or anywhere else
+  // in this Worker.
+  APP_ATTEST_APP_ID?: string;
+
+  // Durable Object backing App Attest assertion replay protection (see
+  // appAttestReplayDurableObject.ts / appAttestCounterStore.ts) — the
+  // production-grade replacement for a rejected Workers-KV-based counter
+  // store (KV cannot provide the atomic compare-and-swap this invariant
+  // needs; a Durable Object's per-instance request serialization can).
+  // Optional/absent in this pass: no Durable Object namespace has been
+  // created and `wrangler.jsonc`'s binding here is local dev/test
+  // simulation configuration only, never deployed. Absent means
+  // `selectAppAttestVerifier` wires `UnavailableAppAttestCounterStore`
+  // (fails closed on every assertion) rather than any fallback.
+  APP_ATTEST_REPLAY?: DurableObjectNamespace<import("./appAttestReplayDurableObject").AppAttestReplayDurableObject>;
+
   // Sign-in-with-Apple identity verification (see appleAuth.ts) — the
   // pre-membership Stage A/C/D/E work. Unset in this pass: the Apple
   // convenience branch of /adopt/confirm stays unavailable

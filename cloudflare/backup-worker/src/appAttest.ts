@@ -10,7 +10,23 @@
 // holding a valid App Attest assertion with no matching Recovery-Code-v2
 // ownership proof must never grant it either — both checks are required.
 
-export class AppAttestVerificationError extends Error {}
+import { verifyAppAttestAttestation, verifyAppAttestAssertion, establishCounterBaseline, AppAttestVerificationDetailError } from "./appAttestVerification";
+import { APPLE_APP_ATTEST_ROOT_CA_DER } from "./appleAppAttestRoot";
+import { UnavailableAppAttestCounterStore, type AppAttestCounterStore } from "./appAttestCounterStore";
+import { DurableObjectAppAttestCounterStore, type AppAttestReplayNamespace } from "./appAttestReplayDurableObject";
+
+export class AppAttestVerificationError extends Error {
+  /** The specific failure reason, when known (see
+   * `AppAttestVerificationDetailError`'s `.code` values) — never exposed to
+   * the HTTP caller beyond the generic `attestation_failed`/`assertion_failed`
+   * codes `index.ts`/`adopt.ts` already map every App Attest failure to;
+   * useful only for this Worker's own `console.log` audit trail. */
+  code?: string;
+  constructor(message: string, code?: string) {
+    super(message);
+    this.code = code;
+  }
+}
 
 export interface AppAttestVerifying {
   /**
@@ -38,24 +54,87 @@ export interface AppAttestVerifying {
 }
 
 /**
- * **PRODUCTION VERIFIER — NOT IMPLEMENTED, FAILS CLOSED.**
+ * **PRODUCTION VERIFIER — real cryptographic verification.**
  *
- * Real App Attest verification means validating Apple's attestation
- * certificate chain (Apple's App Attest root CA → intermediate → leaf), the
- * nonce/receipt extension, the RP ID hash (derived from the app's Team ID +
- * bundle ID), and per-assertion signature + monotonic-counter checks — a
- * real, separate implementation task requiring Apple's published root
- * certificate and this app's Team ID, **not invented here**. This mirrors
- * `auth.ts`'s existing `verifyIdentity` pattern exactly: an unconditional
- * failure, never a fake "verified" result, so this Worker can never be
- * deployed with a silently-broken (i.e. silently-open) attestation check.
+ * Validates Apple's attestation certificate chain (leaf → intermediate →
+ * this Worker's own hardcoded Apple App Attest root, `appleAppAttestRoot.ts`),
+ * the nonce extension (binding the attestation to the server-issued
+ * challenge), the RP ID hash (derived from the injected `appleAppID` —
+ * `"<TeamID>.<BundleID>"`, never hardcoded), the credential id / aaguid /
+ * attestation counter, and — for assertions — the signature plus a
+ * persistent, strictly-increasing counter check (replay protection). See
+ * `appAttestVerification.ts` for the actual protocol implementation this
+ * class wires together.
+ *
+ * **Fails closed, unconditionally, whenever `appleAppID` is not
+ * configured** — mirrors `auth.ts`'s `verifyIdentity` and
+ * `appleAuth.ts`'s `selectAppleIdentityVerifier` "absent means dormant"
+ * pattern exactly: an unset `APP_ATTEST_APP_ID` env var (true in every
+ * deployment today — see `types.ts`) means every call throws, never a
+ * fake "verified" result. `selectAppAttestVerifier` still constructs this
+ * type unconditionally (so the code path exists and is exercised by
+ * tests), but it is functionally inert without that one config value —
+ * exactly the same posture `WorkerBackupCredentialProvider`/
+ * `configuredWorkerEndpoint == nil` already establish for the R2 side.
+ *
+ * The counter store is caller-injected (see `selectAppAttestVerifier`):
+ * production wiring uses `DurableObjectAppAttestCounterStore` when the
+ * `APP_ATTEST_REPLAY` Durable Object binding exists, and
+ * `UnavailableAppAttestCounterStore` (fails every call closed) when it
+ * doesn't — never a Workers-KV-backed store, which was evaluated and
+ * rejected for this specific invariant (see `appAttestCounterStore.ts`'s
+ * header comment): KV's `get`-then-`put` offers no atomic compare-and-swap,
+ * so two concurrent requests for the same App Attest key could both pass a
+ * check for the same or a replayed counter. A Durable Object's per-instance
+ * request serialization closes that race structurally.
  */
 export class ProductionAppAttestVerifier implements AppAttestVerifying {
-  async verifyAttestation(): Promise<Uint8Array> {
-    throw new AppAttestVerificationError("production App Attest verification is not implemented");
+  private readonly appleAppID?: string;
+  private readonly trustAnchorDER: Uint8Array;
+  private readonly counterStore: AppAttestCounterStore;
+
+  constructor(options: { appleAppID?: string; counterStore: AppAttestCounterStore; trustAnchorDER?: Uint8Array }) {
+    this.appleAppID = options.appleAppID;
+    this.counterStore = options.counterStore;
+    this.trustAnchorDER = options.trustAnchorDER ?? APPLE_APP_ATTEST_ROOT_CA_DER;
   }
-  async verifyAssertion(): Promise<void> {
-    throw new AppAttestVerificationError("production App Attest verification is not implemented");
+
+  async verifyAttestation(params: { keyID: string; clientDataHash: Uint8Array; attestationObject: Uint8Array }): Promise<Uint8Array> {
+    if (!this.appleAppID) throw new AppAttestVerificationError("App Attest is not configured on this Worker (APP_ATTEST_APP_ID unset)", "not_configured");
+    try {
+      const publicKey = await verifyAppAttestAttestation({
+        attestationObject: params.attestationObject,
+        clientDataHash: params.clientDataHash,
+        keyIDBase64: params.keyID,
+        appleAppID: this.appleAppID,
+        trustAnchorDER: this.trustAnchorDER,
+      });
+      // Only after every check has passed: establish this key's counter
+      // baseline so the FIRST assertion is checked against a real prior
+      // value, never against "nothing recorded yet".
+      await establishCounterBaseline(this.counterStore, params.keyID);
+      return publicKey;
+    } catch (e) {
+      if (e instanceof AppAttestVerificationDetailError) throw new AppAttestVerificationError(e.message, e.code);
+      throw e;
+    }
+  }
+
+  async verifyAssertion(params: { keyID: string; clientDataHash: Uint8Array; assertion: Uint8Array; publicKey: Uint8Array }): Promise<void> {
+    if (!this.appleAppID) throw new AppAttestVerificationError("App Attest is not configured on this Worker (APP_ATTEST_APP_ID unset)", "not_configured");
+    try {
+      await verifyAppAttestAssertion({
+        assertion: params.assertion,
+        clientDataHash: params.clientDataHash,
+        publicKeyRaw: params.publicKey,
+        appleAppID: this.appleAppID,
+        keyID: params.keyID,
+        counterStore: this.counterStore,
+      });
+    } catch (e) {
+      if (e instanceof AppAttestVerificationDetailError) throw new AppAttestVerificationError(e.message, e.code);
+      throw e;
+    }
   }
 }
 
@@ -136,10 +215,30 @@ function startsWith(data: Uint8Array, prefix: Uint8Array): boolean {
 }
 
 /** Selects the verifier for this environment. Production (no
- * `ALLOW_DEV_ATTESTATION`) always gets the fail-closed verifier — there is no
- * code path that reaches `DevAppAttestVerifier` without an operator
- * consciously setting that var, which this pass never does. */
-export function selectAppAttestVerifier(env: { ALLOW_DEV_ATTESTATION?: string }): AppAttestVerifying {
+ * `ALLOW_DEV_ATTESTATION`) always gets `ProductionAppAttestVerifier` — real
+ * verification code, but functionally inert (fails closed on every call)
+ * until `APP_ATTEST_APP_ID` is configured, which this pass never does.
+ * There is no code path that reaches `DevAppAttestVerifier` without an
+ * operator consciously setting `ALLOW_DEV_ATTESTATION`, which this pass
+ * never does either.
+ *
+ * Counter store selection: `APP_ATTEST_REPLAY` (the Durable Object
+ * binding) present → `DurableObjectAppAttestCounterStore` (production-grade,
+ * atomic). Absent (true in every deployment today — no Durable Object
+ * namespace has been created) → `UnavailableAppAttestCounterStore`, which
+ * fails every assertion closed. There is NO third path that falls back to
+ * Workers KV or to an in-memory store for production traffic — either the
+ * real, atomic backing store exists, or nothing is authorized. */
+export function selectAppAttestVerifier(env: {
+  ALLOW_DEV_ATTESTATION?: string;
+  APP_ATTEST_APP_ID?: string;
+  APP_ATTEST_REPLAY?: AppAttestReplayNamespace;
+}): AppAttestVerifying {
   if (env.ALLOW_DEV_ATTESTATION === "true") return new DevAppAttestVerifier();
-  return new ProductionAppAttestVerifier();
+  return new ProductionAppAttestVerifier({
+    appleAppID: env.APP_ATTEST_APP_ID,
+    counterStore: env.APP_ATTEST_REPLAY
+      ? new DurableObjectAppAttestCounterStore(env.APP_ATTEST_REPLAY)
+      : new UnavailableAppAttestCounterStore(),
+  });
 }

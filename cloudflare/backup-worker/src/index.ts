@@ -19,6 +19,11 @@ import { presignR2Url } from "./presign";
 import { selectAppAttestVerifier } from "./appAttest";
 import { selectAppleIdentityVerifier } from "./appleAuth";
 import { registerOwnershipKey, issueAdoptChallenge, confirmAdoption, resolveSession, AdoptError } from "./adopt";
+// Re-exported so Wrangler/Miniflare can bind `APP_ATTEST_REPLAY` to this
+// class by name (required for any Durable Object binding, local-simulation
+// or real) — see wrangler.jsonc's `durable_objects`/`migrations` blocks.
+// No Durable Object namespace is created or deployed by this export alone.
+export { AppAttestReplayDurableObject } from "./appAttestReplayDurableObject";
 import type {
   Env,
   PresignRequestBody,
