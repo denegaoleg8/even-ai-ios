@@ -195,6 +195,47 @@ final class PersonalAIService {
         lastCommandNote = nil
     }
 
+    /// Switches the active conversation to an **existing** one (selected
+    /// from conversation history) — loads its messages and makes it
+    /// current, exactly like continuing where you left off. Never touches
+    /// Personal AI memory: conversation history and durable memory are
+    /// separate concepts (see `PersonalAIConversationSummary`'s doc
+    /// comment) — opening an old conversation neither adds to nor removes
+    /// from what the Personal AI remembers about the user.
+    func openConversation(_ id: UUID) async {
+        conversationID = id
+        messages = await conversationStore.loadConversation(id: id)
+        conversationDoNotRemember = await store.isConversationExcluded(id)
+        lastCommandNote = nil
+        await conversationStore.setCurrentConversation(id)
+    }
+
+    /// Soft-deletes a conversation from history (its messages stay on disk
+    /// as tombstones, exactly like a memory deletion, for sync/restore
+    /// consistency — see `LocalPersonalAIConversationStore`). If the
+    /// deleted conversation was the active one, starts a fresh conversation
+    /// so the chat screen never keeps showing a deleted thread.
+    func deleteConversation(_ id: UUID) async {
+        var all = await conversationStore.allConversations()
+        guard let idx = all.firstIndex(where: { $0.id == id }) else { return }
+        var conv = all[idx].touched()
+        conv.deletedAt = .now
+        await conversationStore.upsertConversation(conv)
+        if conversationID == id {
+            await startNewConversation()
+        }
+    }
+
+    /// Deterministic, local conversation-history list — every non-deleted
+    /// conversation, newest activity first, with a title derived from the
+    /// first user message when no explicit title has been set. No model
+    /// call, no network: see `PersonalAIConversationHistoryBuilder`.
+    func conversationHistory() async -> [PersonalAIConversationSummary] {
+        let conversations = await conversationStore.allConversations()
+        let messages = await conversationStore.allMessages()
+        return PersonalAIConversationHistoryBuilder.summaries(conversations: conversations, messages: messages)
+    }
+
     // MARK: - Settings toggles
 
     func setMemoryEnabled(_ enabled: Bool) async {

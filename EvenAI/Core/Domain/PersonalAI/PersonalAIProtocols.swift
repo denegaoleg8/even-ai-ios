@@ -37,6 +37,12 @@ protocol PersonalAIConversationStore: Sendable {
     /// AI Chat "always opens".
     func currentConversationID() async -> UUID
     func startNewConversation() async -> UUID
+    /// Makes an **existing** conversation the current one (selected from
+    /// history) — distinct from `startNewConversation()`, which creates a
+    /// new id. Persisted so relaunching the app resumes here, exactly like
+    /// `append`/`startNewConversation` already persist their own choice of
+    /// current conversation.
+    func setCurrentConversation(_ id: UUID) async
 
     // MARK: Phase 2 — sync / backup / restore awareness
 

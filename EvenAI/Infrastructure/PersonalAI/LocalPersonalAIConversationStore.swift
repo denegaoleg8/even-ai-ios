@@ -175,6 +175,13 @@ actor LocalPersonalAIConversationStore: PersonalAIConversationStore {
         return id
     }
 
+    func setCurrentConversation(_ id: UUID) async {
+        ensureLoaded()
+        document.currentConversationID = id
+        ensureConversationRecord(id)
+        persist()
+    }
+
     // MARK: - Phase 2 API
 
     func allConversations() async -> [PersonalAIConversation] {
@@ -284,6 +291,10 @@ actor InMemoryPersonalAIConversationStore: PersonalAIConversationStore {
     }
     func startNewConversation() async -> UUID {
         let id = UUID(); current = id; ensureRecord(id, lastMessageAt: nil); return id
+    }
+    func setCurrentConversation(_ id: UUID) async {
+        current = id
+        ensureRecord(id, lastMessageAt: nil)
     }
     func allConversations() async -> [PersonalAIConversation] { conversations }
     func allMessages() async -> [PersonalAIChatMessage] { messages }

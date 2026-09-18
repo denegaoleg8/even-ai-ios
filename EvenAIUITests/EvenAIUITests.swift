@@ -69,4 +69,129 @@ final class EvenAIUITests: XCTestCase {
         XCTAssertFalse(app.buttons["settings.signInButton"].exists)
         XCTAssertFalse(app.buttons["welcome.signInButton"].exists)
     }
+
+    // MARK: - Phase A: navigation shell (AI / Glasses / Settings)
+
+    /// The app must open directly into Personal AI Chat — not a "No Chat
+    /// Selected" split view, not the legacy Railway-backed chat list —
+    /// since AI is now the default/home tab (see `RootView`'s `RootTab`).
+    func testLaunchesDirectlyIntoPersonalAIChat() throws {
+        let app = XCUIApplication()
+        app.launch()
+
+        XCTAssertTrue(
+            app.staticTexts["Your Personal AI"].waitForExistence(timeout: 10),
+            "Launch must land on Personal AI Chat's own empty state, not any other screen"
+        )
+        XCTAssertTrue(app.textFields["Message"].exists, "Personal AI Chat's input bar must be visible on launch")
+    }
+
+    /// All three top-level destinations must be reachable, and each must
+    /// show the expected existing screen underneath — Glasses must still
+    /// expose both pre-existing G2 screens (AI Conversation, Glasses
+    /// connect/status), unmodified, just promoted out of Settings.
+    func testAllThreeRootTabsAreReachable() throws {
+        let app = XCUIApplication()
+        app.launch()
+
+        XCTAssertTrue(app.tabBars.buttons["AI"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.tabBars.buttons["Glasses"].exists)
+        XCTAssertTrue(app.tabBars.buttons["Settings"].exists)
+
+        app.tabBars.buttons["Glasses"].tap()
+        XCTAssertTrue(app.navigationBars["Glasses"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.buttons["AI Conversation"].waitForExistence(timeout: 5), "Glasses tab must still expose AI Conversation")
+        XCTAssertTrue(app.buttons["glassesTab.glasses"].exists, "Glasses tab must still expose the connect/status screen")
+
+        app.tabBars.buttons["Settings"].tap()
+        XCTAssertTrue(
+            app.staticTexts["settings.accountNotRequired"].waitForExistence(timeout: 10),
+            "Settings tab must show the existing, unmodified Settings screen"
+        )
+    }
+
+    /// The legacy Railway-backed chat (`ChatListView`/`ChatView` —
+    /// "Even AI" title, gear-icon Settings sheet, "New Chat") must not be
+    /// reachable from any of the three root tabs — its source still
+    /// compiles but this is the "removed from user navigation" half of
+    /// Phase A.
+    func testLegacyRailwayChatNotExposedInRootNavigation() throws {
+        let app = XCUIApplication()
+        app.launch()
+        XCTAssertFalse(app.navigationBars["Even AI"].exists)
+        XCTAssertFalse(app.buttons["New Chat"].exists)
+
+        app.tabBars.buttons["Glasses"].tap()
+        XCTAssertFalse(app.navigationBars["Even AI"].exists)
+        XCTAssertFalse(app.buttons["New Chat"].exists)
+
+        app.tabBars.buttons["Settings"].tap()
+        XCTAssertFalse(app.navigationBars["Even AI"].exists)
+        XCTAssertFalse(app.buttons["New Chat"].exists)
+    }
+
+    /// SwiftUI's `TabView` keeps each tab's view hierarchy alive across a
+    /// switch, rather than tearing it down and recreating it — proven here
+    /// via the Settings tab's own navigation depth (pushing into Personal
+    /// AI → Memory) surviving a round trip through the AI tab and back.
+    /// (An earlier version of this test drove it through an unsent
+    /// Personal AI Chat draft + the keyboard instead; that interaction
+    /// hit reproducible XCUITest/iOS-Simulator keyboard-dismissal/hit-
+    /// testing quirks unrelated to the app itself, so this asserts the
+    /// same "tab switch preserves state" property without touching a
+    /// keyboard at all.)
+    func testSwitchingTabsPreservesNavigationState() throws {
+        let app = XCUIApplication()
+        app.launch()
+
+        app.tabBars.buttons["Settings"].tap()
+        XCTAssertTrue(app.buttons["Personal AI"].waitForExistence(timeout: 10))
+        app.buttons["Personal AI"].tap()
+        XCTAssertTrue(app.buttons["Memory"].waitForExistence(timeout: 10))
+        app.buttons["Memory"].tap()
+        XCTAssertTrue(app.navigationBars["Memory"].waitForExistence(timeout: 10))
+
+        app.tabBars.buttons["AI"].tap()
+        XCTAssertTrue(app.staticTexts["Your Personal AI"].waitForExistence(timeout: 10))
+
+        app.tabBars.buttons["Settings"].tap()
+        XCTAssertTrue(
+            app.navigationBars["Memory"].waitForExistence(timeout: 10),
+            "Settings' navigation stack must still be pushed to Memory, not reset to the Settings root, after the round trip"
+        )
+    }
+
+    // MARK: - AI Chat stabilization pass
+
+    /// The navigation-trap fix: `Settings → Personal AI` must no longer
+    /// expose a second path into `PersonalAIChatView` — the AI tab is its
+    /// only entry point now. Memory / Memory & Cloud remain, unaffected.
+    func testRedundantSettingsPersonalAIChatRouteIsGone() throws {
+        let app = XCUIApplication()
+        app.launch()
+
+        app.tabBars.buttons["Settings"].tap()
+        XCTAssertTrue(app.buttons["Personal AI"].waitForExistence(timeout: 10))
+        app.buttons["Personal AI"].tap()
+
+        XCTAssertTrue(app.buttons["Memory"].waitForExistence(timeout: 10), "Memory must remain reachable")
+        XCTAssertTrue(app.buttons["Memory & Cloud"].exists, "Memory & Cloud must remain reachable")
+        XCTAssertFalse(app.buttons["Personal AI Chat"].exists, "the redundant nested chat entry point must be gone")
+    }
+
+    /// The AI tab's chat can reach conversation history and back out of it
+    /// via the standard back button — no restart required, no dead end.
+    func testAIChatCanNavigateToHistoryAndBack() throws {
+        let app = XCUIApplication()
+        app.launch()
+
+        XCTAssertTrue(app.staticTexts["Your Personal AI"].waitForExistence(timeout: 10))
+        app.buttons["History"].tap()
+        XCTAssertTrue(app.navigationBars["Chat History"].waitForExistence(timeout: 10))
+
+        // Standard NavigationStack back button returns to the live chat —
+        // no custom dismissal, no restart.
+        app.navigationBars["Chat History"].buttons.firstMatch.tap()
+        XCTAssertTrue(app.staticTexts["Your Personal AI"].waitForExistence(timeout: 10))
+    }
 }

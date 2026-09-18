@@ -118,7 +118,7 @@ struct HeuristicMemoryExtractor: MemoryExtracting {
                               "i work as", "i'm a ", "im a ", "i am a ", "my role is", "my job is", "my timezone is",
                               "мене звати", "мене звуть", "я живу в", "я живу у", "я мешкаю в", "я мешкаю у",
                               "я працюю в ", "я працюю у ", "я працюю на посаді", "моя посада —", "моя посада -", "мій часовий пояс"]
-        if profileMarkers.contains(where: l.contains) {
+        if profileMarkers.contains(where: l.contains) || ProfileQuestionDetector.statementCarriesProfileFact(text) {
             return PassiveFact(content: text, category: .profile, importance: 0.65, rationale: "durable self-fact")
         }
 

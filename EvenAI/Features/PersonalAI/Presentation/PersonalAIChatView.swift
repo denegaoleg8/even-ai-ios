@@ -22,12 +22,23 @@ struct PersonalAIChatView: View {
         .navigationTitle("Personal AI")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
+            // History gets its own, always-visible entry point — "clear
+            // access to chat history" — rather than being buried in the
+            // overflow menu alongside settings-like toggles.
+            ToolbarItem(placement: .navigation) {
+                NavigationLink {
+                    PersonalAIConversationHistoryView()
+                } label: {
+                    Label("History", systemImage: "clock.arrow.circlepath")
+                }
+                .accessibilityIdentifier("personalAI.chat.historyButton")
+            }
             ToolbarItem(placement: .primaryAction) {
                 Menu {
                     Button {
                         Task { await personalAI.startNewConversation() }
                     } label: {
-                        Label("New Conversation", systemImage: "square.and.pencil")
+                        Label("New Chat", systemImage: "square.and.pencil")
                     }
                     Toggle(isOn: Binding(
                         get: { personalAI.conversationDoNotRemember },

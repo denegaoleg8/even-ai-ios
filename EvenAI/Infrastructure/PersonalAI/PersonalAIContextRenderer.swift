@@ -51,9 +51,23 @@ enum PersonalAIContextRenderer {
         // Known profile / identity facts that answer this very question.
         // Rendered as fact, not "may be relevant" prose, and placed high so a
         // small on-device model answers directly instead of greeting.
+        //
+        // Each bullet is stored in first person, exactly as the user said it
+        // ("my name is Oleg" — see `HeuristicMemoryExtractor.canonicalize`,
+        // which never rewrites grammatical person). A bare "• my name is
+        // Oleg" bullet under a header sentence relies entirely on that one
+        // header for correct attribution — physical testing showed a small
+        // on-device model does not reliably honour it and echoes the
+        // bullet's own first-person phrasing back as its own claim (the
+        // "My name is Oleg" regression). Quoting each bullet as something
+        // the user said is unambiguous per-line, with no per-language
+        // grammar rewriting needed, and generalizes to every memory
+        // category — never hard-coded to a name or to one language.
         if !input.memoryDisabled, !input.knownProfileFacts.isEmpty {
-            let lines = input.knownProfileFacts.prefix(4).map { "• \($0.canonicalContent)" }.joined(separator: "\n")
-            sections.append((1, "Known facts about the user — the user is asking about themselves; answer directly and plainly from these:\n\(lines)"))
+            let lines = input.knownProfileFacts.prefix(4)
+                .map { "• The user has said: \u{201C}\($0.canonicalContent)\u{201D}" }
+                .joined(separator: "\n")
+            sections.append((1, "Known facts about the user — the user is asking about themselves; answer directly and plainly from these (never restate a bullet in the first person, as if it were your own — it describes the USER, e.g. \"my name is Oleg\" means the user's name is Oleg, not yours):\n\(lines)"))
             trace.append("knownProfile=\(input.knownProfileFacts.count)")
         }
 
@@ -73,14 +87,21 @@ enum PersonalAIContextRenderer {
             trace.append("people=\(input.people.count)")
         }
 
+        // Same first-person-attribution risk as `knownProfileFacts` above —
+        // preferences/knowledge/etc. are stored in the user's own words too
+        // ("I prefer dark mode"), so every bullet is quoted the same way.
         if !input.memoryDisabled, !input.otherMemories.isEmpty {
-            let lines = input.otherMemories.prefix(8).map { "• \($0.canonicalContent)" }.joined(separator: "\n")
+            let lines = input.otherMemories.prefix(8)
+                .map { "• The user has said: \u{201C}\($0.canonicalContent)\u{201D}" }
+                .joined(separator: "\n")
             sections.append((2, "Other things you know about the user that may be relevant:\n\(lines)"))
             trace.append("memories=\(input.otherMemories.count)")
         }
 
         if !input.memoryDisabled, !input.excerpts.isEmpty {
-            let lines = input.excerpts.prefix(3).map { "• (\(Self.relativeDay($0.timestamp))) \($0.text)" }.joined(separator: "\n")
+            let lines = input.excerpts.prefix(3)
+                .map { "• (\(Self.relativeDay($0.timestamp))) the user said: \u{201C}\($0.text)\u{201D}" }
+                .joined(separator: "\n")
             sections.append((2, "From earlier conversations:\n\(lines)"))
             trace.append("excerpts=\(input.excerpts.count)")
         }
