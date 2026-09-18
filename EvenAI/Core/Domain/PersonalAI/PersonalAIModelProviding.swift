@@ -77,6 +77,20 @@ struct PersonalAIChatMessage: PersonalCloudSyncable, Hashable {
     /// marked) "do not remember" — the extractor skips it, and it is
     /// excluded from upload and export.
     var eligibleForMemory: Bool
+    /// Image (and, later, other) attachment **metadata** — never the bytes
+    /// themselves (see `PersonalAIMessageAttachment`'s doc comment and
+    /// `PersonalAIAttachmentStoring`, which owns the actual local file).
+    /// Defaults to empty so every existing text-only message, and every
+    /// conversation file written before this field existed, is unaffected:
+    /// `.text` remains the required, primary content; `attachments` is
+    /// purely additive. **Deliberately excluded from what
+    /// `PersonalAIService.extractAndMerge` hands `MemoryExtracting`** — see
+    /// that function's own `PersonalAIExchange` construction, which reads
+    /// only `.text`. This field existing on the message at all is what
+    /// makes that exclusion structural rather than a discipline a future
+    /// edit could accidentally violate: `PersonalAIExchange` simply has no
+    /// field to carry it, however this message is otherwise used.
+    var attachments: [PersonalAIMessageAttachment]
 
     // Sync fields (PersonalCloudSyncable)
     var remoteID: String?
@@ -95,6 +109,7 @@ struct PersonalAIChatMessage: PersonalCloudSyncable, Hashable {
         text: String,
         timestamp: Date = .now,
         eligibleForMemory: Bool = true,
+        attachments: [PersonalAIMessageAttachment] = [],
         remoteID: String? = nil,
         revision: Int = 0,
         syncState: MemorySyncState = .localOnly,
@@ -108,6 +123,7 @@ struct PersonalAIChatMessage: PersonalCloudSyncable, Hashable {
         self.text = text
         self.timestamp = timestamp
         self.eligibleForMemory = eligibleForMemory
+        self.attachments = attachments
         self.remoteID = remoteID
         self.revision = revision
         self.syncState = syncState
@@ -117,7 +133,7 @@ struct PersonalAIChatMessage: PersonalCloudSyncable, Hashable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, conversationID, role, text, timestamp, eligibleForMemory
+        case id, conversationID, role, text, timestamp, eligibleForMemory, attachments
         case remoteID, revision, syncState, deletedAt, ownerID, updatedAt
     }
 
@@ -129,6 +145,10 @@ struct PersonalAIChatMessage: PersonalCloudSyncable, Hashable {
         text = try c.decode(String.self, forKey: .text)
         timestamp = try c.decode(Date.self, forKey: .timestamp)
         eligibleForMemory = try c.decodeIfPresent(Bool.self, forKey: .eligibleForMemory) ?? true
+        // Absent on every message written before this field existed — a
+        // pre-Phase-A conversation file decodes as if every message simply
+        // has no attachments, never a decode failure.
+        attachments = try c.decodeIfPresent([PersonalAIMessageAttachment].self, forKey: .attachments) ?? []
         remoteID = try c.decodeIfPresent(String.self, forKey: .remoteID)
         revision = try c.decodeIfPresent(Int.self, forKey: .revision) ?? 0
         syncState = try c.decodeIfPresent(MemorySyncState.self, forKey: .syncState) ?? .localOnly
@@ -145,6 +165,9 @@ struct PersonalAIChatMessage: PersonalCloudSyncable, Hashable {
         try c.encode(text, forKey: .text)
         try c.encode(timestamp, forKey: .timestamp)
         try c.encode(eligibleForMemory, forKey: .eligibleForMemory)
+        // Only written when non-empty — a text-only message re-serializes
+        // to exactly the same JSON shape it always has, byte for byte.
+        if !attachments.isEmpty { try c.encode(attachments, forKey: .attachments) }
         try c.encodeIfPresent(remoteID, forKey: .remoteID)
         try c.encode(revision, forKey: .revision)
         try c.encode(syncState, forKey: .syncState)

@@ -774,7 +774,16 @@ final class PersonalAIService {
 
     // MARK: - Send a turn
 
-    func send(_ rawText: String) async {
+    /// `attachments` is Phase A's model-layer seam only — no composer UI
+    /// calls this with a non-empty value yet (see the Photo Phase A audit:
+    /// picker/composer UX is Phase B). Threaded into the user message and
+    /// nowhere else in this function: `context`/`PersonalAIExchange`
+    /// construction below still read only `text`, so an attachment can
+    /// never reach `MemoryExtracting` or the model provider through this
+    /// path — see `PersonalAIChatMessage.attachments`'s own doc comment for
+    /// why that's structural, not just how this function happens to be
+    /// written today.
+    func send(_ rawText: String, attachments: [PersonalAIMessageAttachment] = []) async {
         let text = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, status != .thinking else { return }
         if conversationID == nil { await open() }
@@ -786,7 +795,8 @@ final class PersonalAIService {
         let userMessage = PersonalAIChatMessage(
             role: .user,
             text: text,
-            eligibleForMemory: memoryEnabled && !conversationDoNotRemember
+            eligibleForMemory: memoryEnabled && !conversationDoNotRemember,
+            attachments: attachments
         )
         messages.append(userMessage)
         await conversationStore.append(userMessage, conversationID: conversationID)
