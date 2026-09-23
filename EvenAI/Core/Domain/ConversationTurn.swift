@@ -40,6 +40,18 @@ struct ConversationTurn: Identifiable, Codable, Hashable, Sendable {
     /// workaround, which is what "pure/testable domain code" actually
     /// requires in practice.
     var metadata: [String: String]?
+    /// **Single-tap "Ask Personal AI".** `true` for the one finalized
+    /// utterance that consumed an armed `AIConversationEngine
+    /// .askPersonalAIArmed` — an explicit physical invocation, never
+    /// inferred from the utterance's own text. Carries all the way through
+    /// `processTurn`/`generateSuggestedReplies` so
+    /// `PersonalAIContextEnrichingSuggestedReplyGenerator` can route it to
+    /// a general Personal AI answer instead of ordinary suggested-reply
+    /// drafting, without threading a second parameter through every call
+    /// site. `ConversationTurn` is never persisted to disk (see this
+    /// type's own doc comment — pure in-memory domain state), so a plain
+    /// defaulted `Bool` needs no Codable back-compat handling.
+    var isAskPersonalAIQuery: Bool
 
     init(
         id: UUID = UUID(),
@@ -50,7 +62,8 @@ struct ConversationTurn: Identifiable, Codable, Hashable, Sendable {
         suggestedReplies: [SuggestedReply] = [],
         source: TurnSource,
         confidence: Double? = nil,
-        metadata: [String: String]? = nil
+        metadata: [String: String]? = nil,
+        isAskPersonalAIQuery: Bool = false
     ) {
         self.id = id
         self.timestamp = timestamp
@@ -61,6 +74,7 @@ struct ConversationTurn: Identifiable, Codable, Hashable, Sendable {
         self.source = source
         self.confidence = confidence
         self.metadata = metadata
+        self.isAskPersonalAIQuery = isAskPersonalAIQuery
     }
 }
 
@@ -94,7 +108,8 @@ extension ConversationTurn {
         ukrainianTranslation: String?,
         suggestedReplies: [SuggestedReply] = [],
         confidence: Double? = nil,
-        metadata: [String: String]? = nil
+        metadata: [String: String]? = nil,
+        isAskPersonalAIQuery: Bool = false
     ) -> ConversationTurn {
         ConversationTurn(
             id: id,
@@ -105,7 +120,8 @@ extension ConversationTurn {
             suggestedReplies: suggestedReplies,
             source: .liveConversation,
             confidence: confidence,
-            metadata: metadata
+            metadata: metadata,
+            isAskPersonalAIQuery: isAskPersonalAIQuery
         )
     }
 }

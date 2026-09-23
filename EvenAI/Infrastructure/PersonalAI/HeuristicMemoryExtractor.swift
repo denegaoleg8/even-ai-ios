@@ -2,8 +2,11 @@ import Foundation
 
 /// Phase 1 local `MemoryExtracting`: after a meaningful exchange, decide
 /// whether anything durable was said. Deterministic — explicit "remember…"
-/// commands plus a small set of durable self-fact / project / decision
-/// patterns. Everything else is left alone.
+/// commands, a small set of durable self-fact / project / decision VERB
+/// patterns ("I prefer …", "я працюю над …"), plus the general possessive-
+/// COPULA shape ("My hobby is swimming.", "Моя улюблена кава — капучино.")
+/// that covers everyday self-descriptions with no list of topic nouns
+/// (see `possessiveCopulaFact`). Everything else is left alone.
 ///
 /// **Never memorises:** filler / greetings, secrets (`SecretDetector`),
 /// clearly temporary statements ("in Berlin this week" → `workingContext`
@@ -101,15 +104,16 @@ struct HeuristicMemoryExtractor: MemoryExtracting {
         var rationale: String
     }
 
+    static let projectMarkers = ["i'm building", "im building", "i am building", "we're building", "we are building",
+                          "i'm working on", "im working on", "i am working on", "we're launching", "we are launching",
+                          "the launch is", "we decided to", "i decided to", "we're shipping", "our goal is", "the deadline is",
+                          "я будую", "ми будуємо", "я працюю над", "ми працюємо над", "ми запускаємо", "ми вирішили",
+                          "я вирішив", "я вирішила", "наша мета", "наш дедлайн", "дедлайн —", "дедлайн -"]
+
     static func durableFact(in text: String) -> PassiveFact? {
         let l = CommandInterpreter.normalize(text.lowercased())
         if Self.isFiller(l) { return nil }
 
-        let projectMarkers = ["i'm building", "im building", "i am building", "we're building", "we are building",
-                              "i'm working on", "im working on", "i am working on", "we're launching", "we are launching",
-                              "the launch is", "we decided to", "i decided to", "we're shipping", "our goal is", "the deadline is",
-                              "я будую", "ми будуємо", "я працюю над", "ми працюємо над", "ми запускаємо", "ми вирішили",
-                              "я вирішив", "я вирішила", "наша мета", "наш дедлайн", "дедлайн —", "дедлайн -"]
         if projectMarkers.contains(where: l.contains) {
             return PassiveFact(content: text, category: .projects, importance: 0.7, rationale: "durable project statement")
         }
@@ -135,7 +139,201 @@ struct HeuristicMemoryExtractor: MemoryExtracting {
             return PassiveFact(content: text, category: .people, importance: 0.55, rationale: "person context")
         }
 
+        // General "I have <temporal marker> <event>" — "У мене сьогодні
+        // конференція.", "I have a meeting today." No event-noun list
+        // (conference/meeting/whatever — ANY noun qualifies): the only
+        // requirement is a recognized temporal-scope marker somewhere in
+        // the sentence, reusing the SAME vocabulary `applyTemporalHeuristics`
+        // (below) already turns into a `.workingContext` expiry — one
+        // vocabulary, not two. Lands in `.workingContext` from the start
+        // (not re-categorized after the fact), so it's never mistaken for
+        // a permanent profile/project fact even before the expiry heuristic
+        // runs.
+        if let fact = temporalEventFact(in: text) { return fact }
+
+        // General fallback: every marker list above is a closed set of
+        // specific first-person VERB phrases ("i prefer …", "мені
+        // подобається …"). None of them cover the equally ordinary
+        // possessive-COPULA shape — "Моя улюблена кава — капучино.", "My
+        // hobby is swimming.", "Мій основний робочий ноутбук — MacBook
+        // Air." — where the user just states "my <thing> is <value>" with
+        // no verb at all. That gap is the root cause of durable everyday
+        // self-facts silently never being captured; see `possessiveCopulaFact`.
+        if let fact = possessiveCopulaFact(in: text) { return fact }
+
         return nil
+    }
+
+    /// "I have <temporal marker> <event>" — anchored at the sentence's own
+    /// start (same discipline as `possessiveCopulaFact`), so a negation or
+    /// mid-sentence mention never matches. English/Ukrainian only in this
+    /// phase — a German/Polish equivalent can be added the same way later.
+    private static let temporalEventSubjects = ["у мене ", "в мене ", "i have ", "i've got ", "ive got "]
+
+    static func temporalEventFact(in text: String) -> PassiveFact? {
+        guard !text.hasSuffix("?") else { return nil }
+        let lower = text.lowercased()
+        guard temporalEventSubjects.contains(where: { lower.hasPrefix($0) }) else { return nil }
+        let allTemporalMarkers = shortHorizonMarkers + weekHorizonMarkers + monthHorizonMarkers
+        guard allTemporalMarkers.contains(where: { lower.contains($0) }) else { return nil }
+        return PassiveFact(content: text, category: .workingContext, importance: 0.5, rationale: "temporal event statement")
+    }
+
+    /// Pulls just the EVENT half out of a stored temporal-event fact — "У
+    /// мене сьогодні конференція." → "конференція", "I have a meeting
+    /// today." → "a meeting". `nil` when `canonicalContent` isn't shaped
+    /// that way. Strips the leading subject ("у мене "/"i have ") and
+    /// whichever temporal-horizon marker word is present (the SAME
+    /// vocabulary `applyTemporalHeuristics` already owns — not a second
+    /// one), keeping whatever's left as the event description. No
+    /// event-noun list (conference/meeting/whatever — ANY noun qualifies).
+    /// Used by `LightweightLocalReplyGenerator` the same way `copulaValue`
+    /// is — callers must treat `nil` as "cannot ground a short reply in
+    /// this fact," never fabricate one.
+    static func temporalEventValue(in canonicalContent: String) -> String? {
+        let trimmed = canonicalContent.trimmingCharacters(in: .whitespaces)
+        let lower = trimmed.lowercased()
+        guard let subject = temporalEventSubjects.first(where: { lower.hasPrefix($0) }) else { return nil }
+        var rest = String(trimmed.dropFirst(subject.count))
+        let allMarkers = (shortHorizonMarkers + weekHorizonMarkers + monthHorizonMarkers).sorted { $0.count > $1.count }
+        for marker in allMarkers {
+            if let range = rest.range(of: marker, options: .caseInsensitive) {
+                rest.removeSubrange(range)
+            }
+        }
+        let value = rest.trimmingCharacters(in: CharacterSet(charactersIn: " .,!?;:"))
+        return value.isEmpty ? nil : value
+    }
+
+    /// Pulls just the PROJECT half out of a stored project-marker fact —
+    /// "Я працюю над проєктом Aurora." → "проєктом Aurora", "I'm working
+    /// on EvenAI." → "EvenAI". `nil` when `canonicalContent` doesn't open
+    /// with one of `projectMarkers` (the SAME list `durableFact` already
+    /// uses to categorize it `.projects` — not a second one). Whatever
+    /// follows the marker is kept whole — no project-name list, works for
+    /// any project the user names.
+    static func projectValue(in canonicalContent: String) -> String? {
+        let lower = canonicalContent.lowercased()
+        guard let marker = projectMarkers.first(where: { lower.contains($0) }),
+              let range = lower.range(of: marker)
+        else { return nil }
+        let value = String(canonicalContent[range.upperBound...])
+            .trimmingCharacters(in: CharacterSet(charactersIn: " .,!?;:"))
+        return value.isEmpty ? nil : value
+    }
+
+    /// Relational nouns that mean the sentence's subject is SOMEONE ELSE,
+    /// not the user — "Мій колега — Андрій." must never become a fact
+    /// about the user's own coffee/hobby/whatever. Deliberately a short,
+    /// bounded list of relationship WORDS (not topic nouns like "coffee"
+    /// or "hobby" — this generalizes to any topic); mirrors the existing,
+    /// narrower `peopleMarkers` list's own vocabulary above.
+    private static let relationalSubjects = [
+        "друг", "подруга", "колега", "менеджер", "керівник", "чоловік", "дружина",
+        "син", "дочка", "донька", "мама", "тато", "брат", "сестра", "хлопець", "дівчина",
+        "friend", "colleague", "manager", "boss", "husband", "wife",
+        "son", "daughter", "mother", "father", "brother", "sister", "boyfriend", "girlfriend",
+    ]
+
+    /// The general "my <thing> is/— <value>" possessive-copula statement —
+    /// the shape behind "Моя улюблена кава — капучино", "Моє хобі —
+    /// плавання", "My favorite coffee is cappuccino", "My hobby is
+    /// swimming". Deliberately carries **no list of topic nouns**: any
+    /// noun phrase between the possessive subject and the copula
+    /// qualifies, so this generalizes to "Моя улюблена кухня —
+    /// італійська.", "Мій основний робочий ноутбук — MacBook Air.", and
+    /// anything else shaped the same way — never just coffee/cappuccino/
+    /// hobby/swimming, which are acceptance examples, not special cases.
+    ///
+    /// A small set of leading time/UPDATE connectors — "Тепер моя улюблена
+    /// кава — еспресо." states an update, not a fresh unrelated sentence —
+    /// allowed to precede the possessive subject. Deliberately excludes
+    /// every negation word ("не", "ні", …), so "Капучино більше не моя
+    /// улюблена кава." still cannot reach this path — it doesn't open with
+    /// one of these connectors at all, let alone followed by "моя …".
+    private static let leadingUpdateConnectors = ["тепер", "зараз", "відтепер", "actually", "now"]
+
+    /// Guards that keep this from over-firing:
+    ///  - **anchored at the sentence's own start** (optionally after one
+    ///    `leadingUpdateConnectors` word) — only a sentence that itself
+    ///    OPENS with "my …" (or "Now, my …") matches, so a negation
+    ///    ("Капучино більше не моя улюблена кава.") or any mid-sentence
+    ///    mention never does;
+    ///  - the `relationalSubjects` guard above — "Мій колега — Андрій." is
+    ///    a fact about someone else, not a user preference;
+    ///  - a sentence ending in "?" never matches — a question is never a
+    ///    stated fact, which incidentally also keeps a hypothetical ("Якщо
+    ///    я скажу '…', ти це запам'ятаєш?") from being read as its own
+    ///    quoted content, on top of that sentence already failing the
+    ///    anchored-start check (it opens with "Якщо", not "моя").
+    /// Pulls just the VALUE half out of a stored possessive-copula fact —
+    /// "Моя улюблена кава — капучино." → "капучино", "My favorite coffee
+    /// is cappuccino." → "cappuccino". `nil` when `canonicalContent` isn't
+    /// shaped that way (e.g. a verb-based fact like "I prefer async
+    /// updates over quick calls." has no "value" to isolate this way).
+    ///
+    /// Reuses this same type's own copula parser rather than a second
+    /// pattern — a stored fact's `canonicalContent` is the user's original
+    /// sentence verbatim (see `canonicalize`), so it is exactly the shape
+    /// `possessiveCopulaFact` already recognizes. Used by
+    /// `LightweightLocalReplyGenerator` (no NLU, cannot read a full prose
+    /// memory block) to ground ONE short G2 suggested reply in a relevant
+    /// fact — callers must treat `nil` as "cannot ground a short reply in
+    /// this fact," never fabricate one.
+    static func copulaValue(in canonicalContent: String) -> String? {
+        let value = copulaSubjectAndValue(in: canonicalContent, subjects: ["мій", "моя", "моє", "мої"], dash: true)?.value
+            ?? copulaSubjectAndValue(in: canonicalContent, subjects: ["my", "our"], dash: false)?.value
+        return value?.trimmingCharacters(in: CharacterSet(charactersIn: " .!?"))
+    }
+
+    static func possessiveCopulaFact(in text: String) -> PassiveFact? {
+        guard !text.hasSuffix("?") else { return nil }
+        let matches = copulaSubjectAndValue(in: text, subjects: ["мій", "моя", "моє", "мої"], dash: true) != nil
+            || copulaSubjectAndValue(in: text, subjects: ["my", "our"], dash: false) != nil
+        guard matches else { return nil }
+        // The stored fact is always the ORIGINAL sentence exactly as the
+        // user said it — never just the matched phrase/value fragment.
+        return PassiveFact(content: text, category: .preferences, importance: 0.5, rationale: "general possessive-attribute statement")
+    }
+
+    /// `dash`: Ukrainian favours the elliptical "—/–/-" copula ("Моє хобі
+    /// — плавання"); English states the verb ("My hobby is swimming").
+    /// Returns non-nil purely as a match check — the caller always keeps
+    /// `text` (the ORIGINAL sentence, connector included) as the fact.
+    private static func copulaSubjectAndValue(in text: String, subjects: [String], dash: Bool) -> (phrase: String, value: String)? {
+        if let hit = copulaSubjectAndValueAnchored(in: text, subjects: subjects, dash: dash) {
+            return hit
+        }
+        let lower = text.lowercased()
+        for connector in leadingUpdateConnectors where lower.hasPrefix(connector) {
+            var rest = text.dropFirst(connector.count)
+            while let first = rest.first, first == "," || first.isWhitespace { rest = rest.dropFirst() }
+            if let hit = copulaSubjectAndValueAnchored(in: String(rest), subjects: subjects, dash: dash) {
+                return hit
+            }
+        }
+        return nil
+    }
+
+    private static func copulaSubjectAndValueAnchored(in text: String, subjects: [String], dash: Bool) -> (phrase: String, value: String)? {
+        let lower = text.lowercased()
+        guard let subject = subjects.first(where: { lower.hasPrefix($0 + " ") }) else { return nil }
+        let rest = text[text.index(text.startIndex, offsetBy: subject.count + 1)...]
+
+        let separatorRange: Range<String.Index>?
+        if dash {
+            separatorRange = rest.range(of: "—") ?? rest.range(of: "–") ?? rest.range(of: " - ")
+        } else {
+            separatorRange = rest.range(of: " is ", options: .caseInsensitive) ?? rest.range(of: " are ", options: .caseInsensitive)
+        }
+        guard let separatorRange else { return nil }
+
+        let phrase = rest[rest.startIndex..<separatorRange.lowerBound].trimmingCharacters(in: .whitespaces)
+        let value = rest[separatorRange.upperBound...].trimmingCharacters(in: .whitespaces)
+        guard !phrase.isEmpty, !value.isEmpty, phrase.count <= 40 else { return nil }
+        guard !relationalSubjects.contains(where: { phrase.lowercased().contains($0) }) else { return nil }
+
+        return (phrase, value)
     }
 
     static func isFiller(_ lower: String) -> Bool {
@@ -154,19 +352,36 @@ struct HeuristicMemoryExtractor: MemoryExtracting {
     /// "this week / today / right now / tomorrow / until Friday" ⇒ this is
     /// working context, not a permanent fact. Returns the category to
     /// actually use plus an expiry.
+    /// "Today"-scoped — expires the next day, so a fact stated today ("I
+    /// have a conference today.") is current only through today.
+    static let shortHorizonMarkers = [
+        "today", "right now", "this morning", "this afternoon", "tonight", "at the moment", "currently",
+        "сьогодні", "зараз", "цього ранку", "сьогодні вранці", "сьогодні ввечері", "цього вечора", "наразі",
+    ]
+    /// "This week"-scoped, and a same-order-of-magnitude "tomorrow"/"next
+    /// week" bucket — there's no dedicated future-event lifecycle yet (a
+    /// future fact isn't "current" until its day arrives either), so a
+    /// same-week expiry is the closest honest approximation without
+    /// building that out in this phase.
+    static let weekHorizonMarkers = [
+        "this week", "for the week", "until friday", "until monday", "next few days", "this sprint", "for now",
+        "tomorrow", "next week",
+        "цього тижня", "на цьому тижні", "найближчими днями", "цього спринту", "поки що",
+        "завтра", "наступного тижня",
+    ]
+    static let monthHorizonMarkers = ["this month", "until the end of the month", "цього місяця", "до кінця місяця"]
+
     static func applyTemporalHeuristics(content: String, category: MemoryCategory, now: Date) -> (MemoryCategory, Date?) {
         let l = content.lowercased()
-        let shortHorizons = ["today", "right now", "this morning", "this afternoon", "tonight", "at the moment", "currently"]
-        let weekHorizons = ["this week", "for the week", "until friday", "until monday", "next few days", "this sprint", "for now"]
         let calendar = Calendar.current
 
-        if shortHorizons.contains(where: l.contains) {
+        if shortHorizonMarkers.contains(where: l.contains) {
             return (.workingContext, calendar.date(byAdding: .day, value: 1, to: now))
         }
-        if weekHorizons.contains(where: l.contains) {
+        if weekHorizonMarkers.contains(where: l.contains) {
             return (.workingContext, calendar.date(byAdding: .day, value: 7, to: now))
         }
-        if l.contains("this month") || l.contains("until the end of the month") {
+        if monthHorizonMarkers.contains(where: l.contains) {
             return (.workingContext, calendar.date(byAdding: .day, value: 30, to: now))
         }
         return (category, nil)

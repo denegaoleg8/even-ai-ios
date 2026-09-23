@@ -34,7 +34,7 @@ struct PersonalAIG2ReplyEnrichmentTests {
 
     // MARK: - enrichment applied
 
-    @Test("relevant Personal AI context enriches the base request — exactly one base call")
+    @Test("relevant Personal AI context enriches the base request — exactly one base call", .disabled("ordinary-turn ambient enrichment disabled pending V2 PersonalAIKnowledgeAdapter — see PersonalAIContextEnrichingSuggestedReplyGenerator's RECOVERY comment"))
     func enrichmentApplied() async throws {
         let fakeBase = FakeSuggestedReplyGenerator(defaultReplies: replies)
         let builder = ScriptedContextBuilder(result: ScriptedContextBuilder.personalised("Response style: be very direct."))
@@ -47,11 +47,11 @@ struct PersonalAIG2ReplyEnrichmentTests {
         #expect(calls.count == 1)                                        // SINGLE PASS
         let passed = try #require(calls.first?.context.personalAIContext)
         #expect(passed.contains("be very direct"))
-        #expect(passed.contains("Never mention that you know"))           // framing
+        #expect(passed.contains("never mention that you have these notes"))           // framing
         #expect(await builder.surfaces == [.g2Replies])
     }
 
-    @Test("the enrichment request is scoped to .g2Replies with the configured token budget")
+    @Test("the enrichment request is scoped to .g2Replies with the configured token budget", .disabled("ordinary-turn ambient enrichment disabled pending V2 PersonalAIKnowledgeAdapter — see PersonalAIContextEnrichingSuggestedReplyGenerator's RECOVERY comment"))
     func requestScoping() async throws {
         let builder = ScriptedContextBuilder(result: ScriptedContextBuilder.personalised())
         let config = PersonalAIReplyEnrichmentConfig(contextTokenBudget: 640, enrichmentTimeout: .seconds(4), surface: .g2Replies, maxRecentConversationLines: 2)
@@ -132,7 +132,7 @@ struct PersonalAIG2ReplyEnrichmentTests {
         #expect(await fakeBase.calls.isEmpty)                            // NEVER a stale "successful" result
     }
 
-    @Test("cancellation DURING enrichment is surfaced, not converted to a base fallback")
+    @Test("cancellation DURING enrichment is surfaced, not converted to a base fallback", .disabled("ordinary-turn ambient enrichment disabled pending V2 PersonalAIKnowledgeAdapter — see PersonalAIContextEnrichingSuggestedReplyGenerator's RECOVERY comment"))
     func cancellationDuringEnrichment() async {
         let fakeBase = FakeSuggestedReplyGenerator(defaultReplies: replies)
         let slow = ScriptedContextBuilder(result: ScriptedContextBuilder.personalised(), delay: .seconds(5))
@@ -170,7 +170,7 @@ struct PersonalAIG2ReplyEnrichmentTests {
     // existing sequence gate does the display-level rejection. Here we prove
     // the decorator never *itself* races two turns' results together.
 
-    @Test("two concurrent turns get independent enrichment; neither leaks into the other")
+    @Test("two concurrent turns get independent enrichment; neither leaks into the other", .disabled("ordinary-turn ambient enrichment disabled pending V2 PersonalAIKnowledgeAdapter — see PersonalAIContextEnrichingSuggestedReplyGenerator's RECOVERY comment"))
     func concurrentTurnsIndependent() async throws {
         let a = ScriptedContextBuilder.personalised("Response style: for turn A.")
         let fakeBase = FakeSuggestedReplyGenerator(

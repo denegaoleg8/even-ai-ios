@@ -31,27 +31,76 @@ struct PersonalAIModelReplyGeneratorTests {
         PersonalAIModelReplyGenerator(provider: provider, mode: { mode })
     }
 
-    // MARK: - memory / personalization gating
+    // MARK: - generation eligibility vs. personal fact grounding
+    //
+    // Architectural correction (read-only-audit-then-fix task): a missing
+    // personalization block used to mean "never call the provider at all"
+    // (`Failure.noPersonalization`, thrown before any request). The audit
+    // found this coupled two distinct concepts — "may remote AI generate an
+    // ordinary conversational reply at all" and "does personal-fact
+    // grounding exist" — with no security/privacy/anti-fabrication
+    // requirement behind the coupling itself (anti-fabrication lives
+    // entirely in `instruction`'s own unconditional prompt text, asserted
+    // separately below and unaffected by this change). Ordinary generation
+    // is now allowed without a block; grounding remains optional icing.
 
-    @Test("no personalization block (memory disabled / nothing retrieved) → throws, provider is never called")
-    func noBlockNeverCallsProvider() async throws {
-        let provider = FakePersonalAIModelProvider(reply: "a ||| б")
+    @Test("no personalization block (memory disabled / nothing retrieved) → the provider IS still called, for ordinary (non-personalized) generation")
+    func noBlockStillCallsProviderForOrdinaryGeneration() async throws {
+        let provider = FakePersonalAIModelProvider(reply: "Not much, just relaxing. ||| Та нічого особливого.")
         let sut = makeSUT(provider: provider)
 
-        await #expect(throws: PersonalAIModelReplyGenerator.Failure.noPersonalization) {
-            _ = try await sut.generateReplies(for: turn("Guten Tag"), context: context(block: nil))
-        }
-        #expect(await provider.requests.isEmpty)
+        let replies = try await sut.generateReplies(for: turn("Was machst du am Wochenende?"), context: context(block: nil))
+
+        #expect(!replies.isEmpty)
+        let request = try #require(await provider.lastRequest)
+        // No personal notes were forwarded — an EMPTY personalContext, not
+        // a synthesized or fabricated one.
+        #expect(request.personalContext.systemPromptText.isEmpty)
+        #expect(!request.personalContext.hasPersonalization)
     }
 
-    @Test("whitespace-only block is treated as absent → throws, provider not called")
-    func whitespaceBlockNeverCallsProvider() async throws {
-        let provider = FakePersonalAIModelProvider(reply: "a ||| б")
+    @Test("whitespace-only block is treated the same as absent — still an ordinary, ungrounded generation, not a refusal")
+    func whitespaceBlockStillCallsProviderForOrdinaryGeneration() async throws {
+        let provider = FakePersonalAIModelProvider(reply: "I see, thanks. ||| Зрозуміло, дякую.")
         let sut = makeSUT(provider: provider)
-        await #expect(throws: PersonalAIModelReplyGenerator.Failure.noPersonalization) {
-            _ = try await sut.generateReplies(for: turn("x"), context: context(block: "   \n\t"))
-        }
-        #expect(await provider.requests.isEmpty)
+
+        let replies = try await sut.generateReplies(for: turn("x"), context: context(block: "   \n\t"))
+
+        #expect(!replies.isEmpty)
+        let request = try #require(await provider.lastRequest)
+        #expect(request.personalContext.systemPromptText.isEmpty)
+    }
+
+    /// **Anti-fabrication is unconditional.** It was never implemented as
+    /// "refuse to generate without grounding" — that was `noPersonalization`,
+    /// a separate (now-removed-from-the-throw-path) gate. The actual
+    /// safeguard against an invented personal claim is this prompt
+    /// language, present in EVERY request regardless of whether a
+    /// personalization block exists. Proving it survives with `block: nil`
+    /// is the direct evidence that decoupling generation eligibility from
+    /// grounding did not also remove fabrication protection.
+    @Test("the anti-fabrication instruction is present even with NO personalization block")
+    func antiFabricationInstructionPresentEvenWithoutBlock() async throws {
+        let provider = FakePersonalAIModelProvider(reply: "Not much, really. ||| Та нічого особливого.")
+        let sut = makeSUT(provider: provider)
+        _ = try await sut.generateReplies(for: turn("What do you do in your free time?"), context: context(block: nil))
+        let instruction = try #require(await provider.lastRequest).userMessage
+        #expect(instruction.contains("Never state a specific personal fact about me"))
+        #expect(instruction.lowercased().contains("keep the reply general and honest instead of inventing one"))
+        #expect(instruction.lowercased().contains("i usually just read and relax"))
+        #expect(instruction.lowercased().contains("i like watching movies and exercising"))
+    }
+
+    @Test("with personalization present, the block is still forwarded exactly as before — grounding remains available when it exists")
+    func blockStillForwardedWhenPresent() async throws {
+        let provider = FakePersonalAIModelProvider(reply: "I work in software. ||| Я працюю в IT.")
+        let sut = makeSUT(provider: provider)
+        let block = "They mentioned working on a project called Aurora."
+
+        _ = try await sut.generateReplies(for: turn("What do you do?"), context: context(block: block))
+
+        let request = try #require(await provider.lastRequest)
+        #expect(request.personalContext.systemPromptText == block)
     }
 
     // MARK: - request assembly: rendered block only, no raw records
@@ -110,7 +159,18 @@ struct PersonalAIModelReplyGeneratorTests {
         #expect(instruction.contains("\"Wie geht's?\""))                            // the current turn, quoted, right after
         #expect(instruction.contains("follow the NEW subject"))                     // topic-change rule
         #expect(instruction.lowercased().contains("do not keep replying about an earlier topic"))
-        #expect(instruction.contains("never for deciding WHICH topic"))             // memory scope = wording only
+        // Content-grounded suggestions (task-driven change): memory may now
+        // supply a reply's actual content when genuinely relevant, guarded
+        // by an explicit "if it doesn't relate, ignore it" rule rather than
+        // an outright ban on ever using it for content.
+        #expect(instruction.contains("use that specific fact as the actual content of my reply"))
+        #expect(instruction.contains("If the notes don't relate to what was just said, ignore them completely"))
+        // Truthfulness fix (physical regression: fabricated "I love latte."/
+        // "I love reading books." with nothing supporting either) — an
+        // explicit, general rule against inventing an ungrounded personal
+        // claim, alongside (not replacing) the content-grounding rule above.
+        #expect(instruction.contains("Never state a specific personal fact about me"))
+        #expect(instruction.lowercased().contains("keep the reply general and honest instead of inventing one"))
         // the old topically-loaded example is gone entirely
         #expect(instruction.contains("Friday works better for me.") == false)
         #expect(instruction.contains("move it to Friday") == false)
@@ -195,7 +255,17 @@ struct PersonalAIModelReplyGeneratorTests {
         #expect(promptTarget(instruction) == "\"FIFTH: are we still on for lunch?\"")
     }
 
-    @Test("Personal AI memory is scoped to WORDING only — it can flavor a reply but the instruction forbids it changing the topic")
+    /// Content-grounded suggestions (task-driven change) preserve current-
+    /// turn dominance differently than before: instead of an outright ban
+    /// on memory ever supplying content, the instruction is now
+    /// conditional — "use the notes when they relate to what was just
+    /// asked; ignore them completely otherwise." This test's scenario (an
+    /// unrelated scheduling memory, a current turn about something else
+    /// entirely) is exactly the "otherwise" branch: the prompt still
+    /// carries both the topic-change rule AND the "ignore if unrelated"
+    /// rule, and the current turn is still the dominant, clearly-quoted
+    /// target — nothing here tells the model to import the unrelated memory.
+    @Test("Personal AI memory does not override current-turn topic — the instruction says to ignore unrelated notes entirely")
     func memoryCannotOverrideCurrentTurnTopic() async throws {
         let provider = FakePersonalAIModelProvider(reply: "Not yet, will do today. ||| Ще ні, зроблю сьогодні.", provider: .cloud)
         let sut = makeSUT(provider: provider)
@@ -209,8 +279,10 @@ struct PersonalAIModelReplyGeneratorTests {
         let request = try #require(await provider.lastRequest)
         // the block reaches the model as context (personalisation) ...
         #expect(request.personalContext.systemPromptText == block)
-        // ... but the instruction explicitly forbids it changing the topic
-        #expect(request.userMessage.contains("never for deciding WHICH topic I am replying about"))
+        // ... the instruction still tells the model to ignore notes that
+        // don't relate to what was just asked ...
+        #expect(request.userMessage.contains("If the notes don't relate to what was just said, ignore them completely"))
+        // ... and the current turn is still the one, clearly dominant target.
         #expect(promptTarget(request.userMessage) == "\"Have you reviewed the new project proposal?\"")
     }
 
