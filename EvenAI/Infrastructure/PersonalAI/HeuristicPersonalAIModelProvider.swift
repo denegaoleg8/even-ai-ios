@@ -160,6 +160,19 @@ struct HeuristicPersonalAIModelProvider: PersonalAIModelProviding {
         return .en
     }
 
+    /// Photo Phase B: the honest, localized notice shown when a message
+    /// carries an image attachment — no provider in this app understands
+    /// images yet (Phase C wires a real multimodal remote tier). Reuses
+    /// `detectedResponseLanguage` so this notice is worded in the SAME
+    /// language the rest of a reply would be, rather than duplicating a
+    /// second language-detection implementation. Never claims the image was
+    /// looked at — see the type doc comment's "never hallucinate" discipline
+    /// applied to a new situation, not just the memory-leak fix it was
+    /// originally written for.
+    static func photoReceivedNotice(forMessageLanguage message: String) -> String {
+        text(.photoReceivedNoAnalysisYet, detectedResponseLanguage(message))
+    }
+
     private static let bareGreetings: Set<String> = [
         "hi", "hello", "hey", "yo",
         "привіт", "вітаю", "добрий день", "доброго дня", "добрий вечір",
@@ -290,6 +303,7 @@ struct HeuristicPersonalAIModelProvider: PersonalAIModelProviding {
         case howIdApproach, decideOutcome, whatsGoingWrong
         case nameIs, fullNameIs, firstNameIs, lastNameIs, noSurnameOnFile
         case locationIs, occupationIs, languageIs, onFile
+        case photoReceivedNoAnalysisYet
     }
 
     private static func text(_ sentence: Sentence, _ language: ResponseLanguage, value: String = "") -> String {
@@ -383,6 +397,11 @@ struct HeuristicPersonalAIModelProvider: PersonalAIModelProviding {
         case (.onFile, .de): return "Aus dem, was du mir gesagt hast: \(value)"
         case (.onFile, .pl): return "Z tego, co mi powiedziałeś/aś: \(value)"
         case (.onFile, .en): return "From what you've told me: \(value)"
+
+        case (.photoReceivedNoAnalysisYet, .uk): return "Фото додано. Аналіз зображень буде доступний після підключення мультимодального AI."
+        case (.photoReceivedNoAnalysisYet, .de): return "Foto hinzugefügt. Die Bildanalyse wird verfügbar, sobald eine multimodale KI verbunden ist."
+        case (.photoReceivedNoAnalysisYet, .pl): return "Zdjęcie dodane. Analiza obrazów będzie dostępna po podłączeniu multimodalnej AI."
+        case (.photoReceivedNoAnalysisYet, .en): return "Photo added. Image understanding will be available once a multimodal AI is connected."
         }
     }
 

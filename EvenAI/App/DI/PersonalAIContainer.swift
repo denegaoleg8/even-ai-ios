@@ -43,6 +43,9 @@ final class PersonalOwnerBox: @unchecked Sendable {
 struct PersonalAIContainer: Sendable {
     let memoryStore: any PersonalMemoryStore
     let conversationStore: any PersonalAIConversationStore
+    /// Photo Phase A/B — local image attachment bytes. See
+    /// `PersonalAIAttachmentStoring`'s own doc comment.
+    let attachmentStore: any PersonalAIAttachmentStoring
     let contextBuilder: any PersonalAIContextBuilding
     let modelProvider: any PersonalAIModelProviding
     let dataStore: LocalPersonalDataStore
@@ -132,6 +135,12 @@ struct PersonalAIContainer: Sendable {
 
         let memoryStore = LocalPersonalMemoryStore(directory: directory, fileStore: fileStore)
         let conversationStore = LocalPersonalAIConversationStore(directory: directory, fileStore: fileStore)
+        // Photo Phase A/B — image bytes, encrypted at rest via the same
+        // `fileStore`/`keyStore` as memory and conversations. A separate
+        // store (not folded into `conversationStore`) so conversation JSON
+        // never carries binary payloads — see `PersonalAIAttachmentStoring`'s
+        // own doc comment.
+        let attachmentStore = LocalPersonalAIAttachmentStore(directory: directory, fileStore: fileStore)
 
         // Cross-lingual semantic retrieval — SEAM ONLY (Slice 1). The scorer
         // is `NoSemanticScorer` (`modelIdentifier == "none"`), so the builder
@@ -214,6 +223,7 @@ struct PersonalAIContainer: Sendable {
         return PersonalAIContainer(
             memoryStore: memoryStore,
             conversationStore: conversationStore,
+            attachmentStore: attachmentStore,
             contextBuilder: DefaultPersonalAIContextBuilder(
                 store: memoryStore,
                 semanticScorer: semanticScorer,
@@ -259,6 +269,7 @@ struct PersonalAIContainer: Sendable {
             contextBuilder: contextBuilder,
             modelProvider: modelProvider,
             conversationStore: conversationStore,
+            attachmentStore: attachmentStore,
             cloud: PersonalAICloudBundle(
                 dataStore: dataStore,
                 syncEngine: syncEngine,

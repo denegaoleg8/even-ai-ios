@@ -1,23 +1,41 @@
 import SwiftUI
+import PhotosUI
 
 /// The dedicated Personal AI chat. Always opens, retains history, drives
 /// `PersonalAIService` (which uses `PersonalAIContextBuilding` +
-/// `PersonalAIModelProviding` under the hood). Text input only for Phase 1;
-/// voice is a future-compatible addition, not a redesign.
+/// `PersonalAIModelProviding` under the hood). Text + a single photo
+/// attachment per turn as of Photo Phase B — see `PersonalAIMessageComposer`
+/// and `PersonalAIService.importPhotoAttachment`/`send(_:attachments:)`.
 struct PersonalAIChatView: View {
     @Environment(PersonalAIService.self) private var personalAI
     @State private var draft = ""
+    @State private var draftAttachment: PersonalAIMessageAttachment?
+    @State private var isImportingPhoto = false
+    @State private var photoImportErrorMessage: String?
 
     var body: some View {
         VStack(spacing: 0) {
             messagesList
             Divider()
             footer
-            MessageInputBar(text: $draft, isSending: personalAI.status == .thinking) {
-                let text = draft
-                draft = ""
-                Task { await personalAI.send(text) }
+            if let photoImportErrorMessage {
+                banner(text: photoImportErrorMessage, systemImage: "exclamationmark.triangle", tint: .orange)
             }
+            PersonalAIMessageComposer(
+                text: $draft,
+                isSending: personalAI.status == .thinking,
+                draftAttachment: draftAttachment,
+                isImportingPhoto: isImportingPhoto,
+                onPickPhoto: { item in Task { await handlePhotoPick(item) } },
+                onRemoveAttachment: { Task { await removeDraftAttachment() } },
+                onSend: {
+                    let text = draft
+                    let attachments = draftAttachment.map { [$0] } ?? []
+                    draft = ""
+                    draftAttachment = nil
+                    Task { await personalAI.send(text, attachments: attachments) }
+                }
+            )
         }
         .navigationTitle("Personal AI")
         .navigationBarTitleDisplayMode(.inline)
@@ -111,6 +129,41 @@ struct PersonalAIChatView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(AppColor.secondaryBackground)
     }
+
+    /// Loads the picked item's bytes, imports it via `PersonalAIService`
+    /// (validate → downsize → persist locally — see
+    /// `PersonalAIImageAttachmentImporter`), and replaces any prior draft.
+    /// First version supports exactly one image per message, so picking a
+    /// second photo cleanly deletes the first draft's now-abandoned file
+    /// rather than accumulating orphans.
+    private func handlePhotoPick(_ item: PhotosPickerItem) async {
+        photoImportErrorMessage = nil
+        isImportingPhoto = true
+        defer { isImportingPhoto = false }
+        do {
+            guard let data = try await item.loadTransferable(type: Data.self) else {
+                photoImportErrorMessage = "Couldn't load that photo. Try again."
+                return
+            }
+            let attachment = try await personalAI.importPhotoAttachment(data)
+            if let previous = draftAttachment {
+                await personalAI.removeDraftAttachment(previous.id)
+            }
+            draftAttachment = attachment
+        } catch {
+            photoImportErrorMessage = "Couldn't use that photo. Try a different one."
+        }
+    }
+
+    /// The user changed their mind before sending — clears the draft AND
+    /// deletes its already-imported file, so nothing orphaned is left
+    /// behind. Never touches an attachment belonging to an already-sent
+    /// message (this only ever runs on the current, unsent draft).
+    private func removeDraftAttachment() async {
+        guard let attachment = draftAttachment else { return }
+        draftAttachment = nil
+        await personalAI.removeDraftAttachment(attachment.id)
+    }
 }
 
 private struct PersonalAIMessageRow: View {
@@ -119,12 +172,26 @@ private struct PersonalAIMessageRow: View {
     var body: some View {
         HStack {
             if message.role == .user { Spacer(minLength: 40) }
-            Text(message.text)
-                .padding(.horizontal, AppMetrics.Spacing.md)
-                .padding(.vertical, AppMetrics.Spacing.sm)
-                .background(message.role == .user ? AppColor.accent.opacity(0.15) : AppColor.secondaryBackground)
-                .clipShape(RoundedRectangle(cornerRadius: AppMetrics.Radius.bubble, style: .continuous))
-                .frame(maxWidth: .infinity, alignment: message.role == .user ? .trailing : .leading)
+            VStack(alignment: message.role == .user ? .trailing : .leading, spacing: AppMetrics.Spacing.xs) {
+                // Image first, its own rounded rect — not squeezed into the
+                // text bubble's shape. Reopening a conversation resolves
+                // this the exact same way a just-sent message does (both
+                // go through `PersonalAIAttachmentImageView`), and a
+                // missing/corrupt file shows its own compact placeholder
+                // instead of breaking the row.
+                ForEach(message.attachments) { attachment in
+                    PersonalAIAttachmentImageView(attachment: attachment)
+                        .frame(maxWidth: 240)
+                }
+                if !message.text.isEmpty {
+                    Text(message.text)
+                        .padding(.horizontal, AppMetrics.Spacing.md)
+                        .padding(.vertical, AppMetrics.Spacing.sm)
+                        .background(message.role == .user ? AppColor.accent.opacity(0.15) : AppColor.secondaryBackground)
+                        .clipShape(RoundedRectangle(cornerRadius: AppMetrics.Radius.bubble, style: .continuous))
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: message.role == .user ? .trailing : .leading)
             if message.role == .assistant { Spacer(minLength: 40) }
         }
     }

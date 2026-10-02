@@ -78,6 +78,13 @@ final class PersonalAIService {
     private let contextBuilder: any PersonalAIContextBuilding
     private let modelProvider: any PersonalAIModelProviding
     private let conversationStore: any PersonalAIConversationStore
+    /// Photo Phase A/B — local image bytes, separate from `conversationStore`
+    /// (which only ever holds `PersonalAIMessageAttachment` metadata). See
+    /// `PersonalAIAttachmentStoring`'s own doc comment for the full scoping/
+    /// privacy design; this property exists so the view layer never talks to
+    /// the attachment store directly, exactly like it never talks to
+    /// `conversationStore` directly.
+    private let attachmentStore: any PersonalAIAttachmentStoring
     private let commandProcessor: MemoryCommandProcessor
     private let extractor: any MemoryExtracting
     private let merger: MemoryMerger
@@ -97,6 +104,7 @@ final class PersonalAIService {
             .init(.heuristic, HeuristicPersonalAIModelProvider())
         ]),
         conversationStore: any PersonalAIConversationStore = InMemoryPersonalAIConversationStore(),
+        attachmentStore: any PersonalAIAttachmentStoring = InMemoryPersonalAIAttachmentStore(),
         commandProcessor: MemoryCommandProcessor = MemoryCommandProcessor(),
         extractor: any MemoryExtracting = HeuristicMemoryExtractor(),
         merger: MemoryMerger = MemoryMerger(),
@@ -107,6 +115,7 @@ final class PersonalAIService {
         self.contextBuilder = contextBuilder ?? DefaultPersonalAIContextBuilder(store: store)
         self.modelProvider = modelProvider
         self.conversationStore = conversationStore
+        self.attachmentStore = attachmentStore
         self.commandProcessor = commandProcessor
         self.extractor = extractor
         self.merger = merger
@@ -234,6 +243,37 @@ final class PersonalAIService {
         let conversations = await conversationStore.allConversations()
         let messages = await conversationStore.allMessages()
         return PersonalAIConversationHistoryBuilder.summaries(conversations: conversations, messages: messages)
+    }
+
+    // MARK: - Photo Phase B: attachment import / rendering
+
+    /// Validates, downsizes, and locally persists a picked photo — see
+    /// `PersonalAIImageAttachmentImporter`. Returns ready-to-send metadata;
+    /// never touches memory, never leaves the device. The caller (the
+    /// composer) holds this as a draft and passes it to `send(_:attachments:)`
+    /// once the user actually sends.
+    func importPhotoAttachment(_ data: Data) async throws -> PersonalAIMessageAttachment {
+        try await PersonalAIImageAttachmentImporter.importAttachment(from: data, attachmentStore: attachmentStore)
+    }
+
+    /// Resolves a previously-imported attachment's bytes for display —
+    /// `nil` when nothing is stored for `id` (never imported, or already
+    /// removed as an abandoned draft); throws for a genuinely corrupt file.
+    /// Used by the draft-preview and sent-message renderers alike, so
+    /// "reopen a conversation" and "just picked a photo" resolve images the
+    /// exact same way. Never touches `MemoryExtracting` or any provider.
+    func attachmentImageData(for id: UUID) async throws -> Data? {
+        try await attachmentStore.load(id: id)
+    }
+
+    /// Deletes a **draft** attachment's bytes — called only when the user
+    /// removes a picked photo before sending, so changing your mind never
+    /// leaves an orphaned file on disk. Never called for an attachment
+    /// already referenced by a sent message: each attachment id is minted
+    /// once and used exactly once, so this can never affect anything a
+    /// conversation has already persisted.
+    func removeDraftAttachment(_ id: UUID) async {
+        try? await attachmentStore.delete(id: id)
     }
 
     // MARK: - Settings toggles
@@ -774,18 +814,32 @@ final class PersonalAIService {
 
     // MARK: - Send a turn
 
-    /// `attachments` is Phase A's model-layer seam only — no composer UI
-    /// calls this with a non-empty value yet (see the Photo Phase A audit:
-    /// picker/composer UX is Phase B). Threaded into the user message and
-    /// nowhere else in this function: `context`/`PersonalAIExchange`
-    /// construction below still read only `text`, so an attachment can
-    /// never reach `MemoryExtracting` or the model provider through this
-    /// path — see `PersonalAIChatMessage.attachments`'s own doc comment for
-    /// why that's structural, not just how this function happens to be
-    /// written today.
+    /// A user turn may be text-only, text + photo, or (Phase B) photo with
+    /// no caption at all — the guard below accepts any of the three, never
+    /// requiring text merely because attachments exist. `attachments` is
+    /// threaded into the user message and nowhere else in the *normal*
+    /// (steps 2–3) path: `context`/`PersonalAIExchange` construction there
+    /// still read only `text`, so an attachment can never reach
+    /// `MemoryExtracting` or `modelProvider` through it — see
+    /// `PersonalAIChatMessage.attachments`'s own doc comment for why that's
+    /// structural, not just how this function happens to be written today.
+    ///
+    /// **Phase B provider limitation**: no provider in this app understands
+    /// images yet (Phase C wires a real multimodal remote tier). Rather than
+    /// silently answering the caption alone as if no photo were attached —
+    /// or, worse, running an empty caption through the heuristic tier's
+    /// empty-message guard and getting a generic "what would you like to
+    /// talk about?" for a photo-only turn — a message with attachments
+    /// short-circuits straight to an honest, localized notice
+    /// (`HeuristicPersonalAIModelProvider.photoReceivedNotice`) and never
+    /// calls `modelProvider.generate` at all this turn. Explicit memory-
+    /// command processing (step 1, text-only) and passive extraction/style-
+    /// learning (step 4) still run exactly as normal — the image itself
+    /// never reaches either, but existing text-memory semantics for
+    /// whatever caption came with it are unaffected.
     func send(_ rawText: String, attachments: [PersonalAIMessageAttachment] = []) async {
         let text = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty, status != .thinking else { return }
+        guard !text.isEmpty || !attachments.isEmpty, status != .thinking else { return }
         if conversationID == nil { await open() }
         guard let conversationID else { return }
 
@@ -804,6 +858,8 @@ final class PersonalAIService {
         // 1. Apply memory commands in this message (explicit current-instruction tier).
         //    With memory globally disabled, nothing new is stored — a
         //    command is acknowledged as ignored rather than silently saved.
+        //    Safe to run unconditionally even with empty text (a photo-only
+        //    turn) — every consumer here already treats "" as "no command".
         if memoryEnabled {
             let outcomes = await commandProcessor.process(
                 message: text,
@@ -814,6 +870,24 @@ final class PersonalAIService {
             if let note = outcomes.last?.summary { lastCommandNote = note }
         } else if !CommandInterpreter().interpret(text).isEmpty {
             lastCommandNote = "Memory is off — nothing was saved."
+        }
+
+        // Phase B: an attached image is not understood by any provider yet
+        // — see this function's own doc comment. Text-based command
+        // processing above already ran; passive extraction/style-learning
+        // below still runs on whatever caption text came with the photo.
+        if !attachments.isEmpty {
+            let notice = HeuristicPersonalAIModelProvider.photoReceivedNotice(forMessageLanguage: text)
+            let assistantMessage = PersonalAIChatMessage(role: .assistant, text: notice)
+            messages.append(assistantMessage)
+            await conversationStore.append(assistantMessage, conversationID: conversationID)
+            status = .idle
+            if userMessage.eligibleForMemory {
+                await extractAndMerge(userMessage: userMessage, assistantMessage: assistantMessage, conversationID: conversationID)
+                await learnStyle(from: text)
+            }
+            triggerBackgroundSync()
+            return
         }
 
         // 2. Build personalization context.

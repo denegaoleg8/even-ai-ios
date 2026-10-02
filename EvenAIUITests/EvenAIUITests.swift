@@ -83,7 +83,10 @@ final class EvenAIUITests: XCTestCase {
             app.staticTexts["Your Personal AI"].waitForExistence(timeout: 10),
             "Launch must land on Personal AI Chat's own empty state, not any other screen"
         )
-        XCTAssertTrue(app.textFields["Message"].exists, "Personal AI Chat's input bar must be visible on launch")
+        // "Message EvenAI…" — Photo Phase B's composer placeholder
+        // (`PersonalAIMessageComposer`), replacing the shared
+        // `MessageInputBar`'s generic "Message" for Personal AI Chat only.
+        XCTAssertTrue(app.textFields["Message EvenAI…"].exists, "Personal AI Chat's input bar must be visible on launch")
     }
 
     /// All three top-level destinations must be reachable, and each must
