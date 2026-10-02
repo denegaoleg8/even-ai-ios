@@ -176,6 +176,82 @@ struct MemoryRetriever: Sendable {
     }
 }
 
+/// A topic-agnostic, purely grammatical signal: does this utterance ask
+/// the LISTENER about THEMSELVES, not what it asks about. "What are you
+/// working on?", "What do you do in your free time?", "What's your
+/// favorite coffee?", "What are you doing today?" all share this shape.
+/// "What's the weather like?" does not (no second person). "Do you think
+/// it will rain later?" does not either, despite containing "you" — it's
+/// a yes/no opinion question, not one asking the listener to describe
+/// themselves (confirmed as a real false-positive during this feature's
+/// own test run, hence the WH-starter requirement below, not just "any
+/// question with you/your"). **Still true after the physical punctuation
+/// fix below**: "Do you like swimming?" is the SAME yes/no shape as "Do
+/// you think it will rain later?" — this detector still, deliberately,
+/// does not fire for either. Widening to yes/no-starters ("do/are/can/have
+/// you…") was considered and rejected here: distinguishing "asks about a
+/// personal attribute" from "asks a yes/no opinion about something else"
+/// when both share identical starter grammar is exactly the kind of
+/// judgment call this file's own architecture keeps out of a keyword/topic
+/// table and defers to the downstream generation-time LLM. Deliberately NOT a
+/// topic, synonym, or translation table — it never inspects what the
+/// question is about, only its grammatical shape, so it generalizes to any
+/// future personal information without naming it. Covers this app's three primary source
+/// languages (EN/DE/PL — G2 never hears Ukrainian as the "heard" language,
+/// only as memory's own language), mirroring `LightweightLocalReplyGenerator
+/// .Language`'s own three-language scope.
+enum PersonalQuestionShape {
+    private static let secondPersonMarkers: [String] = [
+        "you", "your", "youre", "yours",
+        "du", "dein", "deine", "deinen", "deiner", "deines", "dir", "dich",
+        "ty", "twoj", "twoja", "twoje", "twoim", "twojej", "ciebie", "cie", "tobie",
+    ]
+
+    /// WH-question starters ("what"/"how"/"where"/"which" and equivalents)
+    /// — NOT yes/no starters ("do you", "are you", "can you", …), which ask
+    /// for a yes/no/opinion answer, not a description of the listener.
+    private static let whStarters: [String] = [
+        "what", "whats", "how", "where", "which",
+        "was", "wie", "wo", "welche", "welcher", "welches",
+        "co", "jak", "gdzie", "jaki", "jaka", "jakie", "jakim",
+    ]
+
+    /// `true` for an utterance that BOTH opens with a WH-starter AND
+    /// contains a second-person marker token — narrower than "any question
+    /// mentioning you/your" on purpose (see this type's own doc comment
+    /// for the false positive that required it).
+    ///
+    /// **PHYSICAL FIX**: this used to also require `text.hasSuffix("?")`.
+    /// Physically confirmed (repeated device console captures, both this
+    /// task and earlier): real STT transcripts never carry terminal
+    /// punctuation at all — `finalTranscript="What do you do on weekends"`,
+    /// `finalTranscript="Have you been here before"`, no question mark on
+    /// either, ever. Every existing unit test in this codebase instead
+    /// hardcodes a literal `"?"` into its Swift string literal (`"What do
+    /// you do in your free time?"`), which is exactly why those tests kept
+    /// passing while the identical shape failed physically — the tests
+    /// exercised a shape production input never actually has. Requiring
+    /// `?` made this detector, in practice, permanently false on real
+    /// hardware. Dropping the requirement is the sole change — the WH-starter +
+    /// second-person-marker combination is untouched, still the same
+    /// narrow, already-tested, topic-agnostic grammatical signal it always
+    /// was; punctuation was never a semantically necessary part of that
+    /// signal, only an artifact of how this was first written and tested.
+    ///
+    /// Deliberately NOT `TextSimilarity.tokens` for the second-person
+    /// check — that function's whole job is to STRIP pronouns like
+    /// "you"/"your" as stopwords before relevance scoring, which is
+    /// exactly what this check needs to see, not discard.
+    static func asksAboutTheListener(_ text: String) -> Bool {
+        let lower = text.lowercased().trimmingCharacters(in: .whitespaces)
+        guard whStarters.contains(where: { lower.hasPrefix($0) }) else { return false }
+        let tokens = lower
+            .components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .filter { !$0.isEmpty }
+        return tokens.contains { secondPersonMarkers.contains($0) }
+    }
+}
+
 /// Sweeps expired records to `.archived` so `MemoryRetriever` (and therefore
 /// every prompt) never sees them. Pure — returns the records to persist;
 /// the caller writes them back.
