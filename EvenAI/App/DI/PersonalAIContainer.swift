@@ -106,7 +106,20 @@ struct PersonalAIContainer: Sendable {
              environment: .simulated)
     }
 
-    static func make(cloudService: (any PersonalCloudService)?, environment: PersonalCloudEnvironment) -> PersonalAIContainer {
+    /// - Parameter directory: where the on-disk stores live. `nil` (every
+    ///   production call site — `.live`, `.simulated()`) resolves each
+    ///   store's own default (Application Support). Exists so a test can
+    ///   exercise this EXACT function — the one `.live` calls — over an
+    ///   isolated temp directory, while keeping every other production
+    ///   dependency real (`KeychainSymmetricKeyStore`, `DefaultPersonalAI
+    ///   ContextBuilder`, the real provider tiers): PRODUCTION RUNTIME
+    ///   INVESTIGATION found no existing test ever called `.make`/`.live`
+    ///   at all — every Personal AI memory test hand-assembled its own
+    ///   parallel `LocalPersonalMemoryStore` + `InMemorySymmetricKeyStore`
+    ///   double instead, so this composition root itself had zero direct
+    ///   coverage. This parameter closes that gap without changing what
+    ///   `.live` builds.
+    static func make(cloudService: (any PersonalCloudService)?, environment: PersonalCloudEnvironment, directory: URL? = nil) -> PersonalAIContainer {
         // Resolve a canonical owner id up front so backup/recovery always has a
         // working namespace — V1: this device's Keychain-stable identity, no
         // account and no backend required. `updateOwner(_:)` can later upgrade
@@ -117,8 +130,8 @@ struct PersonalAIContainer: Sendable {
         let keyStore: SymmetricKeyStore = KeychainSymmetricKeyStore()
         let fileStore = EncryptedDocumentFile(keyStore: keyStore)
 
-        let memoryStore = LocalPersonalMemoryStore(fileStore: fileStore)
-        let conversationStore = LocalPersonalAIConversationStore(fileStore: fileStore)
+        let memoryStore = LocalPersonalMemoryStore(directory: directory, fileStore: fileStore)
+        let conversationStore = LocalPersonalAIConversationStore(directory: directory, fileStore: fileStore)
 
         // Cross-lingual semantic retrieval — SEAM ONLY (Slice 1). The scorer
         // is `NoSemanticScorer` (`modelIdentifier == "none"`), so the builder
@@ -127,7 +140,7 @@ struct PersonalAIContainer: Sendable {
         // a later slice; the derived index is already wired and encrypted at
         // rest via the same `fileStore` as memory.
         let semanticScorer: any SemanticMemoryScoring = NoSemanticScorer()
-        let embeddingIndex = EmbeddingVectorIndex(fileStore: fileStore)
+        let embeddingIndex = EmbeddingVectorIndex(directory: directory, fileStore: fileStore)
         let dataStore = LocalPersonalDataStore(
             memory: memoryStore,
             conversations: conversationStore,
