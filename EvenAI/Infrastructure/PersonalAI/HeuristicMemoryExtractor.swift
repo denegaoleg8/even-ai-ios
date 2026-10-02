@@ -26,12 +26,55 @@ struct HeuristicMemoryExtractor: MemoryExtracting {
         excludedConversationIDs: Set<UUID>,
         memoryEnabled: Bool
     ) async -> [MemoryCandidate] {
-        guard memoryEnabled else { return [] }
-        guard !excludedConversationIDs.contains(exchange.conversationID) else { return [] }
+        let evaluation = evaluate(exchange, excludedConversationIDs: excludedConversationIDs, memoryEnabled: memoryEnabled)
+        #if DEBUG
+        // Content-free: WHICH gate decided, plus structural shape of the
+        // user turn (lengths / separator kind / booleans) — never the text.
+        let text = exchange.userText.trimmingCharacters(in: .whitespacesAndNewlines)
+        DiagnosticTrace.log(
+            "PERSONAL_AI_MEMORY_EXTRACT_GATE",
+            "source=userTurn inputLen=\(text.count) gate=\(evaluation.gate.rawValue) candidates=\(evaluation.candidates.count) "
+                + Self.shapeTrace(of: text)
+        )
+        #endif
+        return evaluation.candidates
+    }
+
+    /// The gate that decided an extraction's outcome. Every early return in
+    /// `evaluate` maps to exactly one case, so a zero-candidate result is
+    /// always attributable.
+    enum Gate: String, Sendable {
+        case memoryDisabled
+        case conversationExcluded
+        case tooShort
+        case secretDetected
+        /// The turn was an explicit memory command ("forget …", a rule, a
+        /// style directive) with no `.remember` — handled by
+        /// `MemoryCommandProcessor`, passive capture deliberately skipped.
+        case commandOnly
+        /// No explicit command and no durable-fact shape recognized.
+        case noDurableFactShape
+        case extracted
+    }
+
+    struct Evaluation {
+        var candidates: [MemoryCandidate]
+        var gate: Gate
+    }
+
+    func evaluate(
+        _ exchange: PersonalAIExchange,
+        excludedConversationIDs: Set<UUID>,
+        memoryEnabled: Bool
+    ) -> Evaluation {
+        guard memoryEnabled else { return Evaluation(candidates: [], gate: .memoryDisabled) }
+        guard !excludedConversationIDs.contains(exchange.conversationID) else {
+            return Evaluation(candidates: [], gate: .conversationExcluded)
+        }
 
         let text = exchange.userText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard text.count >= 4 else { return [] }
-        guard !SecretDetector.containsSecret(text) else { return [] }
+        guard text.count >= 4 else { return Evaluation(candidates: [], gate: .tooShort) }
+        guard !SecretDetector.containsSecret(text) else { return Evaluation(candidates: [], gate: .secretDetected) }
 
         var candidates: [MemoryCandidate] = []
         let provenanceConversation = [exchange.conversationID]
@@ -92,8 +135,50 @@ struct HeuristicMemoryExtractor: MemoryExtracting {
             ))
         }
 
-        return candidates
+        if !candidates.isEmpty { return Evaluation(candidates: candidates, gate: .extracted) }
+        return Evaluation(candidates: [], gate: commands.isEmpty ? .noDurableFactShape : .commandOnly)
     }
+
+    #if DEBUG
+    /// Structural, content-free description of a user turn for
+    /// `PERSONAL_AI_MEMORY_EXTRACT_GATE`: which copula separator (if any)
+    /// is present, whether it opens with a possessive subject, what kind of
+    /// character it opens with, and whether it carries a non-breaking
+    /// space. Never the words themselves.
+    static func shapeTrace(of text: String) -> String {
+        // Classified on the RAW input (what the keyboard produced);
+        // `unicodeDash` flags a dash/hyphen that `normalizedForCopula`
+        // folds onto one of the ASCII-visible forms below.
+        let separator: String
+        if text.contains("—") { separator = "emDash" }
+        else if text.contains("–") { separator = "enDash" }
+        else if text.contains(" - ") { separator = "spacedHyphen" }
+        else if text.contains(" -") || text.contains("- ") { separator = "oneSideSpacedHyphen" }
+        else if text.contains("-") { separator = "unspacedHyphen" }
+        else if normalizedForCopula(text) != text && normalizedForCopula(text).contains(where: { "—–-".contains($0) }) { separator = "unicodeDash" }
+        else if text.contains(":") { separator = "colon" }
+        else { separator = "none" }
+
+        let lower = text.lowercased()
+        let possessiveStart = ["мій", "моя", "моє", "мої", "my", "our"].contains { lower.hasPrefix($0 + " ") }
+        let possessiveAfterSpaceVariant = ["мій", "моя", "моє", "мої", "my", "our"].contains { p in
+            lower.hasPrefix(p) && lower.dropFirst(p.count).first.map { $0.isWhitespace && $0 != " " } == true
+        }
+        let leading: String
+        switch text.unicodeScalars.first.map({ $0.properties.generalCategory }) {
+        case .uppercaseLetter?, .lowercaseLetter?, .titlecaseLetter?, .otherLetter?: leading = "letter"
+        case .initialPunctuation?, .finalPunctuation?, .openPunctuation?, .otherPunctuation?, .dashPunctuation?: leading = "punctuation"
+        case .otherSymbol?, .mathSymbol?, .modifierSymbol?, .currencySymbol?: leading = "symbol"
+        case nil: leading = "empty"
+        default: leading = "other"
+        }
+        let nbsp = text.unicodeScalars.contains { $0.properties.generalCategory == .spaceSeparator && $0 != " " }
+        let endsWithQuestion = text.hasSuffix("?")
+        return "separator=\(separator) possessiveStart=\(possessiveStart ? "yes" : "no") "
+            + "possessiveNonASCIISpace=\(possessiveAfterSpaceVariant ? "yes" : "no") leading=\(leading) "
+            + "nbsp=\(nbsp ? "yes" : "no") question=\(endsWithQuestion ? "yes" : "no")"
+    }
+    #endif
 
     // MARK: - Durable-fact patterns
 
@@ -315,14 +400,45 @@ struct HeuristicMemoryExtractor: MemoryExtracting {
         return nil
     }
 
-    private static func copulaSubjectAndValueAnchored(in text: String, subjects: [String], dash: Bool) -> (phrase: String, value: String)? {
+    /// Folds the Unicode forms iOS text input (and paste) can produce onto
+    /// the three separators and the single space the copula parser matches:
+    /// every Unicode space separator (NBSP, narrow NBSP, thin space, …) →
+    /// " "; em-dash-class punctuation → "—"; en/figure dash → "–";
+    /// hyphen-class punctuation (U+2010 hyphen, U+2011 non-breaking hyphen,
+    /// U+2212 minus, small/fullwidth hyphen-minus) → "-". Character-for-
+    /// character, parser-only — the stored fact is always the original text.
+    static func normalizedForCopula(_ text: String) -> String {
+        String(text.map { ch -> Character in
+            guard ch.unicodeScalars.count == 1, let scalar = ch.unicodeScalars.first else { return ch }
+            if scalar.properties.generalCategory == .spaceSeparator { return " " }
+            switch scalar.value {
+            case 0x2014, 0x2015, 0x2E3A, 0x2E3B, 0xFE58: return "—"
+            case 0x2012, 0x2013: return "–"
+            case 0x2010, 0x2011, 0x2212, 0xFE63, 0xFF0D: return "-"
+            default: return ch
+            }
+        })
+    }
+
+    /// First ASCII hyphen that works as a copula: any spacing around it —
+    /// " - ", "-", " -", "- " ("Моє хобі-плавання.") — as long as both the
+    /// phrase before and the value after are non-empty.
+    private static func hyphenCopulaRange(in rest: Substring) -> Range<String.Index>? {
+        guard let range = rest.range(of: "-") else { return nil }
+        let before = rest[rest.startIndex..<range.lowerBound].trimmingCharacters(in: .whitespaces)
+        let after = rest[range.upperBound...].trimmingCharacters(in: .whitespaces)
+        return before.isEmpty || after.isEmpty ? nil : range
+    }
+
+    private static func copulaSubjectAndValueAnchored(in rawText: String, subjects: [String], dash: Bool) -> (phrase: String, value: String)? {
+        let text = normalizedForCopula(rawText)
         let lower = text.lowercased()
         guard let subject = subjects.first(where: { lower.hasPrefix($0 + " ") }) else { return nil }
         let rest = text[text.index(text.startIndex, offsetBy: subject.count + 1)...]
 
         let separatorRange: Range<String.Index>?
         if dash {
-            separatorRange = rest.range(of: "—") ?? rest.range(of: "–") ?? rest.range(of: " - ")
+            separatorRange = rest.range(of: "—") ?? rest.range(of: "–") ?? hyphenCopulaRange(in: rest)
         } else {
             separatorRange = rest.range(of: " is ", options: .caseInsensitive) ?? rest.range(of: " are ", options: .caseInsensitive)
         }

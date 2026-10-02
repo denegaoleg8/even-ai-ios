@@ -1000,9 +1000,23 @@ final class PersonalAIService {
             excludedConversationIDs: excluded,
             memoryEnabled: memoryEnabled
         )
+        #if DEBUG
+        var mergeOutcomes: [String] = []
+        var storeWrites = 0
+        #endif
         for candidate in candidates {
             let current = await store.allMemories()
-            switch merger.reconcile(candidate: candidate, against: current) {
+            let decision = merger.reconcile(candidate: candidate, against: current)
+            #if DEBUG
+            switch decision {
+            case .create: mergeOutcomes.append("create"); storeWrites += 1
+            case .duplicate: mergeOutcomes.append("duplicate"); storeWrites += 1
+            case .mergeInto: mergeOutcomes.append("mergeInto"); storeWrites += 1
+            case .supersede: mergeOutcomes.append("supersede"); storeWrites += 1
+            case .reject: mergeOutcomes.append("reject")
+            }
+            #endif
+            switch decision {
             case .create(let record):
                 await store.upsert([record])
             case .duplicate(_, let refreshed):
@@ -1021,6 +1035,26 @@ final class PersonalAIService {
                 DiagnosticTrace.log("PERSONAL_AI_MEMORY", "candidate rejected: \(reason)")
             }
         }
+        #if DEBUG
+        // PRODUCTION RUNTIME INVESTIGATION (diagnostic question 1: "Does the
+        // persisted memory store contain an active memory record after the
+        // first chat?"). Content-free: counts only, taken right after this
+        // exchange's extraction/merge has fully applied to `store`, so the
+        // NEXT physical run answers directly whether a record actually
+        // landed in the store this turn — independent of whether a LATER
+        // session can load it back (that's `PERSONAL_AI_MEMORY_LOAD`, in
+        // `LocalPersonalMemoryStore.ensureLoaded()`).
+        let afterMemories = await store.allMemories()
+        DiagnosticTrace.log(
+            "PERSONAL_AI_MEMORY_EXTRACT",
+            "invoked=yes source=userTurn inputLen=\(userMessage.text.count) "
+                + "candidatesExtracted=\(candidates.count) merge=[\(mergeOutcomes.joined(separator: ","))] "
+                + "storeWriteAttempted=\(storeWrites > 0 ? "yes" : "no") storeWrites=\(storeWrites) "
+                + "totalMemoriesBefore=\(existing.count) totalMemoriesAfter=\(afterMemories.count) "
+                + "activeAfter=\(afterMemories.filter { $0.status == .active }.count) "
+                + "storeID=\(ObjectIdentifier(store as AnyObject))"
+        )
+        #endif
     }
 
     private func learnStyle(from text: String) async {
