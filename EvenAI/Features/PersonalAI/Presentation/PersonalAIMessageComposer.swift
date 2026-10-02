@@ -21,6 +21,11 @@ struct PersonalAIMessageComposer: View {
     /// supports exactly one image per message.
     var draftAttachment: PersonalAIMessageAttachment?
     var isImportingPhoto: Bool
+    /// The composer's `TextField` focus, owned by the caller — see
+    /// `PersonalAIChatView`'s toolbar navigation, which explicitly resigns
+    /// this before pushing History/starting a new chat rather than relying
+    /// on implicit keyboard dismissal. AI Chat navigation-trap fix.
+    var isFocused: FocusState<Bool>.Binding
     var onPickPhoto: (PhotosPickerItem) -> Void
     var onRemoveAttachment: () -> Void
     var onSend: () -> Void
@@ -52,6 +57,14 @@ struct PersonalAIMessageComposer: View {
                         .font(.system(size: 24))
                         .foregroundStyle(AppColor.textSecondary)
                 }
+                // `.plain` is a known, cheap mitigation for a real class of
+                // SwiftUI/iOS bug where a `PhotosPicker`'s default button
+                // styling has been observed to broaden what gesture
+                // recognition it captures in a view that also hosts an
+                // active `TextField` — defensive, not proven necessary on
+                // its own, but zero-risk alongside the keyboard-dismissal
+                // fixes below.
+                .buttonStyle(.plain)
                 .disabled(isSending || isImportingPhoto)
                 .accessibilityLabel("Add Photo")
                 .accessibilityIdentifier("personalAI.composer.addPhoto")
@@ -63,7 +76,34 @@ struct PersonalAIMessageComposer: View {
                     .padding(.vertical, AppMetrics.Spacing.sm)
                     .background(AppColor.secondaryBackground)
                     .clipShape(RoundedRectangle(cornerRadius: AppMetrics.Radius.medium, style: .continuous))
+                    .focused(isFocused)
+                    // A stable identifier independent of the placeholder
+                    // string — matching `app.textFields["Message EvenAI…"]`
+                    // by XCUITest stops resolving reliably once the field
+                    // has typed content (its accessibility label can shift
+                    // to the current value), which is exactly what broke
+                    // `testAIChatCanNavigateToHistoryWhileKeyboardIsActive`
+                    // in the simulator during this same forensic pass — a
+                    // test-fragility artifact, not an app bug, but worth
+                    // fixing properly rather than working around.
                     .accessibilityIdentifier("personalAI.composer.textField")
+                    // Keyboard-dismissal is a first-class requirement, not an
+                    // incidental side effect of tapping some other button —
+                    // see the physical-retest forensic report. A "Done" key
+                    // on the keyboard's OWN accessory bar is hosted by UIKit
+                    // in a separate input-accessory layer, not this view's
+                    // main hierarchy — so it keeps working to dismiss focus
+                    // even in the scenario under investigation where the
+                    // in-hierarchy toolbar's own touch handling is suspect.
+                    .toolbar {
+                        ToolbarItemGroup(placement: .keyboard) {
+                            Spacer()
+                            Button("Done") {
+                                isFocused.wrappedValue = false
+                            }
+                            .accessibilityIdentifier("personalAI.composer.keyboardDone")
+                        }
+                    }
 
                 Button(action: onSend) {
                     Image(systemName: "arrow.up.circle.fill")
@@ -103,12 +143,15 @@ struct PersonalAIMessageComposer: View {
 }
 
 private struct PersonalAIMessageComposerPreview: View {
+    @FocusState private var isFocused: Bool
+
     var body: some View {
         PersonalAIMessageComposer(
             text: .constant(""),
             isSending: false,
             draftAttachment: nil,
             isImportingPhoto: false,
+            isFocused: $isFocused,
             onPickPhoto: { _ in },
             onRemoveAttachment: {},
             onSend: {}

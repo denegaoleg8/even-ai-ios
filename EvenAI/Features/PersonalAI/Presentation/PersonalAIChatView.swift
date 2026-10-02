@@ -12,10 +12,37 @@ struct PersonalAIChatView: View {
     @State private var draftAttachment: PersonalAIMessageAttachment?
     @State private var isImportingPhoto = false
     @State private var photoImportErrorMessage: String?
+    /// AI Chat navigation-trap fix. Phase B introduced `PhotosPicker` into
+    /// the composer alongside the already-active `TextField`; on a
+    /// physical device that combination has been observed to leave the
+    /// toolbar's "History" tap target unreliable once the keyboard is up,
+    /// with no way out short of restarting the app. Explicitly resigning
+    /// focus before navigating — rather than relying on whatever the
+    /// responder chain happens to be doing when the toolbar item is
+    /// tapped — removes that dependency entirely.
+    @FocusState private var isComposerFocused: Bool
+    /// Drives `.navigationDestination(isPresented:)` below. A `Button`
+    /// setting this explicitly (rather than a `NavigationLink` reacting to
+    /// the current responder-chain state) makes "dismiss keyboard, then
+    /// push History" a deterministic, code-driven sequence.
+    @State private var isHistoryPresented = false
 
     var body: some View {
         VStack(spacing: 0) {
             messagesList
+                // Standard iOS affordance: dragging the message list down
+                // dismisses the keyboard interactively, exactly like
+                // Messages/Mail — does not depend on any button's touch
+                // handling, so it keeps working even in the scenario the
+                // physical-retest forensic investigation is chasing (the
+                // in-hierarchy toolbar's own tap routing being suspect).
+                .scrollDismissesKeyboard(.interactively)
+                // A plain tap anywhere on the message list also resigns
+                // focus — the other standard "tap outside to dismiss"
+                // affordance. `.contentShape` first so an empty area (not
+                // just a message bubble) is tappable.
+                .contentShape(Rectangle())
+                .onTapGesture { isComposerFocused = false }
             Divider()
             footer
             if let photoImportErrorMessage {
@@ -26,6 +53,7 @@ struct PersonalAIChatView: View {
                 isSending: personalAI.status == .thinking,
                 draftAttachment: draftAttachment,
                 isImportingPhoto: isImportingPhoto,
+                isFocused: $isComposerFocused,
                 onPickPhoto: { item in Task { await handlePhotoPick(item) } },
                 onRemoveAttachment: { Task { await removeDraftAttachment() } },
                 onSend: {
@@ -42,10 +70,13 @@ struct PersonalAIChatView: View {
         .toolbar {
             // History gets its own, always-visible entry point — "clear
             // access to chat history" — rather than being buried in the
-            // overflow menu alongside settings-like toggles.
+            // overflow menu alongside settings-like toggles. A `Button`
+            // (not `NavigationLink`) that explicitly resigns composer focus
+            // before pushing — see `isComposerFocused`'s doc comment.
             ToolbarItem(placement: .navigation) {
-                NavigationLink {
-                    PersonalAIConversationHistoryView()
+                Button {
+                    isComposerFocused = false
+                    isHistoryPresented = true
                 } label: {
                     Label("History", systemImage: "clock.arrow.circlepath")
                 }
@@ -54,6 +85,7 @@ struct PersonalAIChatView: View {
             ToolbarItem(placement: .primaryAction) {
                 Menu {
                     Button {
+                        isComposerFocused = false
                         Task { await personalAI.startNewConversation() }
                     } label: {
                         Label("New Chat", systemImage: "square.and.pencil")
@@ -68,6 +100,9 @@ struct PersonalAIChatView: View {
                     Image(systemName: "ellipsis.circle")
                 }
             }
+        }
+        .navigationDestination(isPresented: $isHistoryPresented) {
+            PersonalAIConversationHistoryView()
         }
         .task { await personalAI.open() }
     }

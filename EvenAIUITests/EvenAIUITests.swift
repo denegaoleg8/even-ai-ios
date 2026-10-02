@@ -197,4 +197,78 @@ final class EvenAIUITests: XCTestCase {
         app.navigationBars["Chat History"].buttons.firstMatch.tap()
         XCTAssertTrue(app.staticTexts["Your Personal AI"].waitForExistence(timeout: 10))
     }
+
+    /// AI Chat navigation-trap regression (physical iPhone + G2 test,
+    /// Photo Phase B pass): reported as "enters chat, starts typing, then
+    /// History becomes unreachable — only a restart gets out." Unlike
+    /// `testAIChatCanNavigateToHistoryAndBack` above (which taps History
+    /// on the untouched empty state and did NOT catch this), this drives
+    /// the composer's `TextField` into focus — keyboard up — first, since
+    /// that is specifically the reported trigger condition. See
+    /// `PersonalAIChatView.isComposerFocused`'s doc comment for the fix
+    /// (explicit focus resignation + `Button`/`.navigationDestination`
+    /// instead of a `NavigationLink` reacting to whatever the responder
+    /// chain happens to be doing).
+    func testAIChatCanNavigateToHistoryWhileKeyboardIsActive() throws {
+        let app = XCUIApplication()
+        app.launch()
+
+        // A stable identifier, not the placeholder text — matching by
+        // placeholder stops resolving reliably once the field has typed
+        // content (see `personalAI.composer.textField`'s doc comment).
+        let composer = app.textFields["personalAI.composer.textField"]
+        XCTAssertTrue(composer.waitForExistence(timeout: 10))
+        composer.tap()
+        composer.typeText("Hello")
+        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5), "typing must bring up the keyboard for this to exercise the reported trigger condition")
+
+        app.buttons["History"].tap()
+        XCTAssertTrue(
+            app.navigationBars["Chat History"].waitForExistence(timeout: 10),
+            "History must remain reachable while the composer's keyboard is active — no restart required"
+        )
+
+        // Back out, and the typed draft must still be there — the fix must
+        // not cost the in-progress draft.
+        app.navigationBars["Chat History"].buttons.firstMatch.tap()
+        XCTAssertTrue(app.staticTexts["Your Personal AI"].waitForExistence(timeout: 10))
+        XCTAssertEqual(composer.value as? String, "Hello", "the draft must survive the round trip through History")
+    }
+
+    /// **Physical retest (2026-09-19) forensic follow-up.** The prior fix
+    /// (above) addressed navigating away while focused; the physical symptom
+    /// reported this time is more specific — the keyboard itself never
+    /// dismisses naturally, independent of navigating anywhere. This proves
+    /// the NEW, first-class keyboard-dismissal affordance: the "Done" key
+    /// on the keyboard's OWN accessory bar (`.toolbar(placement: .keyboard)`
+    /// in `PersonalAIMessageComposer`) — a UIKit input-accessory layer
+    /// distinct from the in-hierarchy toolbar the simulator/XCUITest can
+    /// reliably drive.
+    ///
+    /// What this test CANNOT prove — genuinely PHYSICAL TEST REQUIRED:
+    /// whether the `PhotosPicker`/keyboard touch-interference the forensic
+    /// investigation is chasing reproduces on real hardware at all (the
+    /// Simulator's touch/responder-chain handling is not guaranteed to
+    /// match a physical device for this exact class of bug — see the
+    /// original investigation's own note on this), and the interactive
+    /// scroll-to-dismiss / tap-outside affordances' actual feel.
+    func testAIChatKeyboardDismissesViaKeyboardAccessoryDoneButton() throws {
+        let app = XCUIApplication()
+        app.launch()
+
+        let composer = app.textFields["personalAI.composer.textField"]
+        XCTAssertTrue(composer.waitForExistence(timeout: 10))
+        composer.tap()
+        composer.typeText("Hello")
+        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
+
+        app.buttons["personalAI.composer.keyboardDone"].tap()
+        XCTAssertFalse(
+            app.keyboards.firstMatch.waitForExistence(timeout: 3),
+            "the keyboard's own Done key must dismiss it — a first-class affordance, not incidental to navigating away"
+        )
+        // Still not trapped: History remains reachable afterward too.
+        app.buttons["History"].tap()
+        XCTAssertTrue(app.navigationBars["Chat History"].waitForExistence(timeout: 10))
+    }
 }
