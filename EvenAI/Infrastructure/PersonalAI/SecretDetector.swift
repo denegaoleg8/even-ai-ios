@@ -26,6 +26,12 @@ enum SecretDetector {
         ("private-key-block", #"-----BEGIN [A-Z ]*PRIVATE KEY-----"#),
         ("ssh-key", #"\bssh-(rsa|ed25519|dss) [A-Za-z0-9+/]{40,}"#),
         ("password-assignment", #"(?i)\b(password|passwd|pwd|passphrase|secret|api[_ -]?key|token|credential)s?\b\s*(is|=|:|are)\s*\S{4,}"#),
+        // Ukrainian equivalent. The general possessive-copula extraction
+        // (`HeuristicMemoryExtractor.possessiveCopulaFact`) generalizes to
+        // ANY "мій/моя/моє <noun> — <value>" statement with no topic-noun
+        // list — including "Мій пароль — …" — so this keyword set must
+        // cover Ukrainian too, not just the English forms above.
+        ("password-assignment-uk", #"(?i)\b(парол\w*|секрет\w*|токен\w*|апі[ -]?ключ\w*|ключ[ -]?доступу\w*|облікові[ -]?дан\w*)\b\s*[—–:=-]\s*\S{4,}"#),
         ("long-hex-blob", #"\b[0-9a-fA-F]{40,}\b"#),
         ("card-number", #"\b(?:\d[ -]?){13,16}\b"#),
     ]
