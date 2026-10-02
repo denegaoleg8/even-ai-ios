@@ -847,7 +847,11 @@ final class PersonalAIService {
             // data.
             DiagnosticTrace.log(
                 "PERSONAL_AI_CHAT",
-                "success messageID=\(userMessage.id) provider=\(result.provider.rawValue) memoryEnabled=\(memoryEnabled ? "yes" : "no") \(context.buildTrace.joined(separator: " "))"
+                "success messageID=\(userMessage.id) turnHash=\(DiagnosticTrace.safeHash(text)) turnLen=\(text.count) "
+                    + "provider=\(result.provider.rawValue) respHash=\(DiagnosticTrace.safeHash(result.text)) respLen=\(result.text.count) "
+                    + "ctxHash=\(DiagnosticTrace.safeHash(context.systemPromptText)) ctxLen=\(context.systemPromptText.count) "
+                    + "historyCount=\(max(0, messages.count - 2)) memoryEnabled=\(memoryEnabled ? "yes" : "no") "
+                    + "\(context.buildTrace.joined(separator: " "))"
             )
 
             // 4. Passive extraction — only for eligible turns. This runs
@@ -861,10 +865,10 @@ final class PersonalAIService {
             triggerBackgroundSync()
         } catch let error as PersonalAIError {
             status = .failed(error.userFacingMessage)
-            DiagnosticTrace.log("PERSONAL_AI_CHAT", "generation failed: \(error)")
+            DiagnosticTrace.log("PERSONAL_AI_CHAT", "generationFailed turnHash=\(DiagnosticTrace.safeHash(text)) errorType=\(type(of: error))")
         } catch {
             status = .failed(PersonalAIError.generationFailed("\(type(of: error))").userFacingMessage)
-            DiagnosticTrace.log("PERSONAL_AI_CHAT", "generation failed: \(type(of: error))")
+            DiagnosticTrace.log("PERSONAL_AI_CHAT", "generationFailed turnHash=\(DiagnosticTrace.safeHash(text)) errorType=\(type(of: error))")
         }
     }
 
