@@ -736,6 +736,204 @@ struct AIConversationEngineTests {
         #expect(store.session.turns.last?.detectedLanguage == "en")
     }
 
+    // MARK: - Single-tap "Ask Personal AI"
+    //
+    // Physical G2 audit: an explicit `single_tap` (parsed by the SDK,
+    // unused anywhere in this app before this feature) arms exactly ONE
+    // Personal AI turn — the answer-generation logic itself lives in
+    // `PersonalAIContextEnrichingSuggestedReplyGenerator` (see
+    // `PersonalAIAskAIDecoratorTests`); these prove the ENGINE's own
+    // arm/consume/lifecycle mechanics: one-shot semantics, partial
+    // immunity, and every disarm boundary.
+
+    @Test("Ask AI: a single-tap arms the next finalized utterance for Personal AI")
+    func singleTapArmsNextUtterance() async throws {
+        let store = AgentContextStore()
+        let spy = SpyGlassesTransport()
+        let transcriber = ManualContinuousTranscriber()
+        let service = AIConversationEngine(
+            glassesTransport: spy,
+            transcriber: transcriber,
+            translator: ScriptedLanguageTranslator(languageCodes: [:]),
+            agentContextStore: store,
+            defaults: freshDefaults()
+        )
+        await service.start()
+        try? await Task.sleep(for: Self.propagationDelay)
+
+        await spy.simulateNavigation(.askPersonalAIRequested)
+        try? await Task.sleep(for: Self.propagationDelay)
+        await transcriber.emit("Який мій пріоритет у проєкті Aurora?")
+        try? await Task.sleep(for: Self.propagationDelay)
+
+        #expect(store.session.turns.last?.isAskPersonalAIQuery == true)
+        #expect(store.session.turns.last?.originalText == "Який мій пріоритет у проєкті Aurora?")
+    }
+
+    @Test("Ask AI: a partial transcript does not consume the armed state — only the finalized utterance does")
+    func partialDoesNotConsumeArmedState() async throws {
+        let store = AgentContextStore()
+        let spy = SpyGlassesTransport()
+        let transcriber = ManualContinuousTranscriber()
+        let service = AIConversationEngine(
+            glassesTransport: spy,
+            transcriber: transcriber,
+            translator: ScriptedLanguageTranslator(languageCodes: [:]),
+            agentContextStore: store,
+            defaults: freshDefaults()
+        )
+        await service.start()
+        try? await Task.sleep(for: Self.propagationDelay)
+        await spy.simulateNavigation(.askPersonalAIRequested)
+        try? await Task.sleep(for: Self.propagationDelay)
+
+        await transcriber.emitPartial("Який мій")
+        try? await Task.sleep(for: Self.propagationDelay)
+        await transcriber.emit("Який мій пріоритет у Aurora?")
+        try? await Task.sleep(for: Self.propagationDelay)
+
+        #expect(store.session.turns.last?.isAskPersonalAIQuery == true)
+    }
+
+    @Test("Ask AI: exactly one finalized utterance consumes the armed state — the following ordinary utterance returns to normal Conversation routing")
+    func consumesExactlyOnceThenReturnsToNormalConversation() async throws {
+        let store = AgentContextStore()
+        let spy = SpyGlassesTransport()
+        let transcriber = ManualContinuousTranscriber()
+        let service = AIConversationEngine(
+            glassesTransport: spy,
+            transcriber: transcriber,
+            translator: ScriptedLanguageTranslator(languageCodes: ["hello there": "en"], translation: "переклад"),
+            agentContextStore: store,
+            defaults: freshDefaults()
+        )
+        await service.start()
+        try? await Task.sleep(for: Self.propagationDelay)
+        await spy.simulateNavigation(.askPersonalAIRequested)
+        try? await Task.sleep(for: Self.propagationDelay)
+
+        await transcriber.emit("Який мій пріоритет у Aurora?")
+        try? await Task.sleep(for: Self.propagationDelay)
+        await transcriber.emit("hello there")
+        try? await Task.sleep(for: Self.propagationDelay)
+
+        #expect(store.session.turns.count == 2)
+        #expect(store.session.turns.first?.isAskPersonalAIQuery == true)
+        // Back to ordinary Conversation routing — normal Auto-mode language
+        // resolution runs again, unaffected by the Ask AI turn before it.
+        #expect(store.session.turns.last?.isAskPersonalAIQuery == false)
+        #expect(store.session.turns.last?.detectedLanguage == "en")
+    }
+
+    @Test("Ask AI: a single-tap does not trigger return-to-live — double-tap and page navigation remain independently functional")
+    func singleTapDoesNotCollideWithDoubleTapOrSwipe() async throws {
+        let spy = SpyGlassesTransport()
+        let transcriber = ManualContinuousTranscriber()
+        let service = AIConversationEngine(
+            glassesTransport: spy,
+            transcriber: transcriber,
+            translator: ScriptedLanguageTranslator(languageCodes: ["first phrase": "en", "second phrase": "en"], translation: "переклад"),
+            defaults: freshDefaults()
+        )
+        await service.start()
+        await transcriber.emit("first phrase")
+        await transcriber.emit("second phrase")
+        try? await Task.sleep(for: .milliseconds(100))
+
+        // Browse away from live via page navigation — proves swipe-driven
+        // navigation still works exactly as before.
+        await spy.simulateNavigation(.pageChanged(index: 3))
+        try? await Task.sleep(for: .milliseconds(100))
+        #expect(!service.followLive)
+
+        // A single-tap (Ask AI arm) must not itself act as return-to-live.
+        await spy.simulateNavigation(.askPersonalAIRequested)
+        try? await Task.sleep(for: .milliseconds(100))
+        #expect(!service.followLive, "single-tap must not trigger return-to-live")
+
+        // double-tap still works, unaffected by single-tap handling existing.
+        await spy.simulateNavigation(.returnToLiveRequested)
+        try? await Task.sleep(for: .milliseconds(100))
+        #expect(service.followLive, "double-tap must still return to live")
+    }
+
+    @Test("Ask AI: a G2 disconnect clears an armed-but-unconsumed tap — a new session never inherits it")
+    func disconnectClearsArmedState() async throws {
+        let store = AgentContextStore()
+        let transport = ControllableGlassesTransport(initialState: .connected)
+        let transcriber = ManualContinuousTranscriber()
+        let service = AIConversationEngine(
+            glassesTransport: transport,
+            transcriber: transcriber,
+            translator: ScriptedLanguageTranslator(languageCodes: ["hello there": "en"], translation: "переклад"),
+            agentContextStore: store,
+            defaults: freshDefaults()
+        )
+        await service.start()
+        try? await Task.sleep(for: Self.propagationDelay)
+        await transport.simulateNavigation(.askPersonalAIRequested)
+        try? await Task.sleep(for: Self.propagationDelay)
+
+        await transport.simulateConnectionChange(.disconnected)
+        try? await Task.sleep(for: Self.propagationDelay)
+        #expect(service.state == .idle)
+
+        // A brand-new session must not inherit the stale arm — mirrors
+        // `newSessionResetsAutoLock`'s exact pattern for `autoLockedLanguage`.
+        await transport.simulateConnectionChange(.connected)
+        await service.start()
+        try? await Task.sleep(for: Self.propagationDelay)
+        await transcriber.emit("hello there")
+        try? await Task.sleep(for: Self.propagationDelay)
+
+        #expect(store.session.turns.last?.isAskPersonalAIQuery == false)
+    }
+
+    @Test("Ask AI: stop()/start() clears an armed-but-unconsumed tap")
+    func stopResetClearsArmedState() async throws {
+        let store = AgentContextStore()
+        let spy = SpyGlassesTransport()
+        let transcriber = ManualContinuousTranscriber()
+        let service = AIConversationEngine(
+            glassesTransport: spy,
+            transcriber: transcriber,
+            translator: ScriptedLanguageTranslator(languageCodes: ["hello there": "en"], translation: "переклад"),
+            agentContextStore: store,
+            defaults: freshDefaults()
+        )
+        await service.start()
+        try? await Task.sleep(for: Self.propagationDelay)
+        await spy.simulateNavigation(.askPersonalAIRequested)
+        try? await Task.sleep(for: Self.propagationDelay)
+
+        await service.stop()
+        await service.start() // a new session — the arm must not survive
+
+        await transcriber.emit("hello there")
+        try? await Task.sleep(for: Self.propagationDelay)
+
+        #expect(store.session.turns.last?.isAskPersonalAIQuery == false)
+    }
+
+    @Test("Ask AI: with no tap at all, ordinary Conversation behavior is completely unchanged")
+    func noTapMeansOrdinaryConversationUnchanged() async throws {
+        let store = AgentContextStore()
+        let spy = SpyGlassesTransport()
+        let service = AIConversationEngine(
+            glassesTransport: spy,
+            transcriber: ScriptedContinuousTranscriber(finals: ["hello there"]),
+            translator: ScriptedLanguageTranslator(languageCodes: ["hello there": "en"], translation: "переклад"),
+            agentContextStore: store,
+            defaults: freshDefaults()
+        )
+
+        await service.start()
+        try? await Task.sleep(for: Self.propagationDelay)
+
+        #expect(store.session.turns.last?.isAskPersonalAIQuery == false)
+        #expect(store.session.turns.last?.detectedLanguage == "en")
+    }
+
     // MARK: - Per-turn concurrency / "hangs on one phrase" regression guards
 
     /// The core regression guard for the actual reported bug: before the

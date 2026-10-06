@@ -332,6 +332,19 @@ final class AIConversationEngine {
     /// reset in `start()`, exactly matching "reset the Auto language lock
     /// when a new Live Translation session begins."
     private var autoLockedLanguage: String?
+    /// **Single-tap "Ask Personal AI."** Armed by a G2 `single_tap`
+    /// (`GlassesNavigationEvent.askPersonalAIRequested`), consumed by
+    /// exactly the next FINALIZED utterance (never a partial — see
+    /// `prepareAndDispatch(final:)`, the only place this is read and
+    /// cleared together). One-shot by construction: reading it always
+    /// clears it in the same statement, so there is no separate place
+    /// that could forget to disarm it after a successful consumption.
+    /// Also explicitly reset — logged as a disarm whenever it was
+    /// actually armed — in `start()` and `terminateSession(...)`, so a
+    /// stale arm from a prior/aborted session, a G2 disconnect, or a
+    /// fatal STT failure never lets some later, unrelated utterance
+    /// become an unexpected Personal AI query.
+    private var askPersonalAIArmed = false
     private let defaults: UserDefaults
 
     private let glassesTransport: GlassesTransport
@@ -545,6 +558,19 @@ final class AIConversationEngine {
     private var audioExpectedIntervalMs: Double?
 
     private static let ukrainianLanguageCode = "uk"
+    /// Sentinel `detectedLanguage` for an Ask Personal AI turn — see
+    /// `prepareAndDispatch(final:)`'s Ask AI branch. Deliberately not a
+    /// real BCP-47 code (so it can never collide with one, and trivially
+    /// never equals `ukrainianLanguageCode`): an Ask AI question's
+    /// language is irrelevant to Conversation-mode's Auto-lock/translation
+    /// machinery, which this bypasses entirely rather than perturbs — the
+    /// eventual ANSWER's language is resolved independently, from the
+    /// question text itself, exactly like the existing profile
+    /// direct-answer path already does.
+    private static let askPersonalAILanguageCode = "askPersonalAI"
+    /// Lightweight, non-destructive G2 feedback shown the instant a
+    /// single-tap arms Ask Personal AI — see `armAskPersonalAI()`.
+    private static let askPersonalAIArmedFeedback = "Ask AI…"
     /// The primary supported source languages — everything requirement #1
     /// / #3 is scoped to. Auto mode only ever *locks* onto one of these
     /// (never onto some other confidently-detected language — a stray
@@ -927,6 +953,10 @@ final class AIConversationEngine {
         // session begins" — a lock from a previous session (possibly a
         // different speaker/language entirely) must never carry over.
         autoLockedLanguage = nil
+        // Same reasoning for a stale Ask Personal AI arm — a tap from a
+        // session that already ended must never make this fresh session's
+        // first unrelated utterance become an unexpected Personal AI query.
+        disarmAskPersonalAI(reason: "sessionStart")
         turnSequenceCounter = 0
         highestDisplayedTurnSequence = 0
         replyPresentationByTurn.removeAll()
@@ -1060,6 +1090,11 @@ final class AIConversationEngine {
         // A held local reply for a session that is ending must never be
         // displayed by a grace task that hasn't been cancelled yet.
         replyPresentationByTurn.removeAll()
+        // Lifecycle boundary (stop / G2 disconnect / fatal STT failure —
+        // every path funnels through here, see this function's own doc
+        // comment): an armed-but-never-consumed tap must not survive into
+        // whatever happens next.
+        disarmAskPersonalAI(reason: reason)
         resetUtteranceState()
         await transcriber.stopTranscribing()
         try? await glassesTransport.setMicrophoneEnabled(false)
@@ -1247,7 +1282,50 @@ final class AIConversationEngine {
             await applyPageIndexNavigation(index)
         case .returnToLiveRequested:
             await returnToLive(reason: "returnToLiveRequested")
+        case .askPersonalAIRequested:
+            await armAskPersonalAI()
         }
+    }
+
+    /// Single-tap "Ask Personal AI" — arms exactly one turn. Only takes
+    /// effect while a live session is actually running (`state ==
+    /// .listening`): a tap delivered outside that window (e.g. a stray
+    /// event during teardown) has no active utterance stream to attach
+    /// to, so arming it would just leave a stale, never-consumed flag for
+    /// `start()`'s own reset to clean up later — simpler to not arm it at
+    /// all. Gives lightweight, non-destructive feedback ("Ask AI…") on
+    /// G2's current display — `sendText(_:)` replaces the visible page
+    /// exactly as any other display update already does; it does not
+    /// touch `agentContextStore`/Glasses Chat history at all, so the next
+    /// turn's normal display (Ask AI answer or ordinary translation)
+    /// simply replaces it, same as always.
+    private func armAskPersonalAI() async {
+        guard state == .listening else {
+            DiagnosticTrace.log("G2_ASK_AI_ARMED", "ignored reason=sessionNotListening")
+            return
+        }
+        askPersonalAIArmed = true
+        DiagnosticTrace.log("G2_ASK_AI_ARMED", "turnID=pending")
+        do {
+            try await glassesTransport.sendText(Self.askPersonalAIArmedFeedback)
+        } catch {
+            // Purely cosmetic feedback — a failed display update here must
+            // never affect whether the armed state itself takes effect.
+            DiagnosticTrace.log("G2_ASK_AI_ARMED", "feedbackDisplayFailed error=\(error)")
+        }
+    }
+
+    /// The one place `askPersonalAIArmed` is ever cleared without being
+    /// consumed by a finalized utterance — lifecycle boundaries only
+    /// (`start()`, `terminateSession(...)`). Consumption itself (the
+    /// success path) is logged separately, at the exact point it happens,
+    /// in `prepareAndDispatch(final:)`. A no-op (no log) when nothing was
+    /// actually armed, so `start()`/`terminateSession(...)` don't spam a
+    /// disarm line on every single session that never used Ask AI at all.
+    private func disarmAskPersonalAI(reason: String) {
+        guard askPersonalAIArmed else { return }
+        askPersonalAIArmed = false
+        DiagnosticTrace.log("G2_ASK_AI_DISARMED", "reason=\(reason)")
     }
 
     /// Translates a raw G2 page index into a semantic `DisplayMode`
@@ -1572,20 +1650,47 @@ final class AIConversationEngine {
         // browsing here too.
         reclaimLiveDisplayIfBrowsingReplies(reason: "newSpeechFinal")
 
-        guard let languageCode = await resolveSourceLanguage(for: text) else {
-            DiagnosticTrace.log("SHORT_UTTERANCE_TRACE", "REJECTED reason=languageUndetectable text=\"\(text)\"")
-            return
+        // Single-tap "Ask Personal AI" — one-shot consumption. Read AND
+        // clear together, right here, so this finalized utterance is the
+        // ONLY thing that can ever consume an armed tap (a partial never
+        // reaches this function at all — see `handlePartial(_:)` vs.
+        // `prepareAndDispatch(final:)`). Deliberately BEFORE language
+        // resolution: an Ask AI question is very often spoken in the
+        // wearer's own language (commonly Ukrainian, which Conversation
+        // mode correctly ignores below) — the explicit tap is the intent,
+        // not the detected source language.
+        let isAskAITurn = askPersonalAIArmed
+        if isAskAITurn {
+            askPersonalAIArmed = false
+            DiagnosticTrace.log("G2_ASK_AI_UTTERANCE_ACCEPTED", "textHash=\(DiagnosticTrace.safeHash(text))")
+            DiagnosticTrace.log("G2_ASK_AI_DISARMED", "reason=utteranceAccepted")
         }
-        lastRecognizedPhrase = text
-        DiagnosticTrace.log("SHORT_UTTERANCE_TRACE", "LANGUAGE_ACCEPTED text=\"\(text)\" language=\(languageCode)")
-        DiagnosticTrace.log("UPSTREAM_TRACE", "LANGUAGE_DETECTED language=\(languageCode)")
-        guard languageCode != Self.ukrainianLanguageCode else {
-            DiagnosticTrace.log("UPSTREAM_TRACE", "UKRAINIAN_IGNORED")
-            DiagnosticTrace.log("SHORT_UTTERANCE_TRACE", "HANDOFF_REJECTED reason=ukrainian text=\"\(text)\"")
-            return
+
+        let languageCode: String
+        if isAskAITurn {
+            // Bypasses `resolveSourceLanguage`/the Auto-lock entirely —
+            // see `askPersonalAILanguageCode`'s own doc comment. Never
+            // touches `autoLockedLanguage`, so an Ask AI question can
+            // never perturb ordinary Conversation-mode language behavior.
+            languageCode = Self.askPersonalAILanguageCode
+            lastRecognizedPhrase = text
+        } else {
+            guard let resolved = await resolveSourceLanguage(for: text) else {
+                DiagnosticTrace.log("SHORT_UTTERANCE_TRACE", "REJECTED reason=languageUndetectable text=\"\(text)\"")
+                return
+            }
+            lastRecognizedPhrase = text
+            DiagnosticTrace.log("SHORT_UTTERANCE_TRACE", "LANGUAGE_ACCEPTED text=\"\(text)\" language=\(resolved)")
+            DiagnosticTrace.log("UPSTREAM_TRACE", "LANGUAGE_DETECTED language=\(resolved)")
+            guard resolved != Self.ukrainianLanguageCode else {
+                DiagnosticTrace.log("UPSTREAM_TRACE", "UKRAINIAN_IGNORED")
+                DiagnosticTrace.log("SHORT_UTTERANCE_TRACE", "HANDOFF_REJECTED reason=ukrainian text=\"\(text)\"")
+                return
+            }
+            languageCode = resolved
+            DiagnosticTrace.log("UPSTREAM_TRACE", "FOREIGN_LANGUAGE_ACCEPTED language=\(languageCode)")
+            DiagnosticTrace.log("SHORT_UTTERANCE_TRACE", "HANDOFF_ACCEPTED text=\"\(text)\" language=\(languageCode)")
         }
-        DiagnosticTrace.log("UPSTREAM_TRACE", "FOREIGN_LANGUAGE_ACCEPTED language=\(languageCode)")
-        DiagnosticTrace.log("SHORT_UTTERANCE_TRACE", "HANDOFF_ACCEPTED text=\"\(text)\" language=\(languageCode)")
 
         // Turn id assigned NOW, before any async work, and the turn
         // appended immediately with no translation yet (filled in later
@@ -1598,7 +1703,8 @@ final class AIConversationEngine {
         let turn = ConversationTurn.liveConversationTurn(
             originalText: text,
             detectedLanguage: languageCode,
-            ukrainianTranslation: nil
+            ukrainianTranslation: nil,
+            isAskPersonalAIQuery: isAskAITurn
         )
         DiagnosticTrace.log("TURN_RECEIVED", "id=\(turn.id) text=\"\(text.prefix(60))\" language=\(languageCode)")
         DiagnosticTrace.log("AI_CONVERSATION_FINAL", "turnID=\(turn.id) text=\"\(text.prefix(60))\" language=\(languageCode)")
@@ -1898,6 +2004,39 @@ final class AIConversationEngine {
         }
     }
 
+    /// Ask Personal AI's own, much shorter counterpart to `processTurn` —
+    /// no translation, no translation-only header display. Mirrors exactly
+    /// the staleness-claim discipline `processTurn` uses right before
+    /// dispatching `generateSuggestedReplies` (claim `highestDisplayedTurnSequence`
+    /// synchronously, before any `await`, so two turns racing each other
+    /// can't both decide they're the newest), then dispatches the SAME
+    /// `generateSuggestedReplies(for:sequence:turnStartTime:)` every
+    /// ordinary turn uses — the Personal AI reply-enrichment decorator
+    /// (Infrastructure/PersonalAI) reads `turn.isAskPersonalAIQuery` to
+    /// route it to a direct Personal AI answer instead of ordinary
+    /// suggested-reply drafting; this function itself knows nothing about
+    /// Personal AI. A turn that loses the staleness race is removed from
+    /// `agentContextStore` (it has no translation to leave behind, unlike
+    /// an ordinary turn — nothing useful survives it).
+    private func processAskPersonalAITurn(_ turn: ConversationTurn, sequence: Int, turnStartTime: Date) async {
+        let turnID = turn.id
+        guard sequence >= highestDisplayedTurnSequence else {
+            DiagnosticTrace.log("REAL_TURN_TRACE", "DISPLAY_REQUEST skipped turnID=\(turnID) reason=staleTurn(newerTurnAlreadyDisplayed)")
+            agentContextStore.removeTurn(id: turnID)
+            DiagnosticTrace.log("TURN_PIPELINE_RELEASED", "id=\(turnID) reason=staleBeforeAskAI")
+            return
+        }
+        highestDisplayedTurnSequence = sequence
+        pruneReplyPresentationsOlderThan(sequence)
+
+        let replyTask = Task { [weak self] in
+            guard let self else { return }
+            await self.generateSuggestedReplies(for: turn, sequence: sequence, turnStartTime: turnStartTime)
+        }
+        turnTasks.append(replyTask)
+        DiagnosticTrace.log("TURN_PIPELINE_RELEASED", "id=\(turnID) reason=askAIDispatched")
+    }
+
     /// The independent, per-turn pipeline: translation (bounded by
     /// `translationTimeout`) → G2 display (skipped if a newer turn has
     /// already superseded this one) → Glasses Chat persistence (best-
@@ -1910,6 +2049,19 @@ final class AIConversationEngine {
     private func processTurn(_ turn: ConversationTurn, text: String, languageCode: String, turnStartTime: Date, sequence: Int) async {
         let turnID = turn.id
         DiagnosticTrace.log("TURN_PROCESSING_STARTED", "turnID=\(turnID) sequence=\(sequence)")
+
+        // Ask Personal AI turns skip translation entirely — translating a
+        // question the wearer already understands (very often already in
+        // Ukrainian) into Ukrainian is meaningless, and the direct-answer
+        // presentation lane doesn't need it: `GlassesPresentationLayer
+        // .pages(for:)`'s `isDirectAnswer` branch renders independently of
+        // `turn.ukrainianTranslation`. Reply generation (the actual
+        // Personal AI answer) is dispatched exactly like an ordinary
+        // turn's — same staleness bookkeeping, same `generateSuggestedReplies`.
+        if turn.isAskPersonalAIQuery {
+            await processAskPersonalAITurn(turn, sequence: sequence, turnStartTime: turnStartTime)
+            return
+        }
 
         DiagnosticTrace.log("UPSTREAM_TRACE", "TRANSLATION_START text=\"\(text.prefix(60))\"")
         DiagnosticTrace.log("POST_STT_TRACE", "TRANSLATION_REQUEST_SENT language=\(languageCode)")

@@ -231,4 +231,47 @@ struct GlassesPresentationLayerTests {
         }
         #expect(pages[0].contains("UA: Як ти?"))
     }
+
+    // MARK: - Direct Personal AI answers (Ask Personal AI / profile direct answers)
+
+    private func directAnswer(_ original: String, _ ukrainian: String) -> SuggestedReply {
+        SuggestedReply(originalLanguageText: original, ukrainianText: ukrainian, ordering: 0, isDirectAnswer: true)
+    }
+
+    @Test("a direct answer on a turn WITHOUT a translation (an Ask Personal AI turn) is still shown, as its own Personal AI block")
+    func directAnswerWithoutTranslationIsShown() {
+        let askTurn = turn(originalText: "What is my hobby?", translation: nil,
+                           replies: [directAnswer("From what you've told me: swimming", "Плавання")], detectedLanguage: "askPersonalAI")
+        let expected = ["Personal AI:\nFrom what you've told me: swimming\nUA: Плавання"]
+        #expect(GlassesPresentationLayer.pages(for: askTurn) == expected)
+        #expect(GlassesPresentationLayer.conversationPages(for: askTurn, previousTurn: nil) == expected)
+        #expect(GlassesPresentationLayer.meetingPages(for: askTurn) == expected)
+    }
+
+    @Test("a direct answer on a TRANSLATED turn keeps the conversation header and labels the answer inside the reply block")
+    func directAnswerWithTranslationKeepsHeader() {
+        let translated = turn(originalText: "What's my name?", translation: "Як мене звати?",
+                              replies: [directAnswer("Your name is Zoe.", "Тебе звати Zoe.")])
+        let pages = GlassesPresentationLayer.pages(for: translated)
+        #expect(pages == ["What's my name?\n\nUA: Як мене звати?\n\nPersonal AI:\nYour name is Zoe.\nUA: Тебе звати Zoe."])
+
+        let meeting = GlassesPresentationLayer.meetingPages(for: translated).joined(separator: "\n---\n")
+        #expect(meeting.contains("What's my name?"))
+        #expect(meeting.contains("UA: Як мене звати?"))
+        #expect(meeting.contains("Personal AI:\nYour name is Zoe."))
+    }
+
+    @Test("unchanged: a turn without a translation and without a direct answer still produces no page")
+    func noTranslationNoDirectAnswerStillEmpty() {
+        let untranslated = turn(originalText: "Hello", translation: nil, replies: [reply("Hi!", "Привіт!", ordering: 0)])
+        #expect(GlassesPresentationLayer.pages(for: untranslated).isEmpty)
+        #expect(GlassesPresentationLayer.meetingPages(for: untranslated).isEmpty)
+    }
+
+    @Test("unchanged: ordinary (non-direct) suggested replies carry no Personal AI label")
+    func ordinaryRepliesHaveNoPersonalAILabel() {
+        let ordinary = turn(originalText: "How are you?", translation: "Як ти?", replies: [reply("Fine, thanks.", "Добре, дякую.", ordering: 0)])
+        #expect(!GlassesPresentationLayer.pages(for: ordinary).joined().contains("Personal AI:"))
+        #expect(!GlassesPresentationLayer.meetingPages(for: ordinary).joined().contains("Personal AI:"))
+    }
 }

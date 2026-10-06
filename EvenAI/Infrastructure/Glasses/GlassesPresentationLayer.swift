@@ -82,6 +82,37 @@ enum GlassesPresentationLayer {
         for turn: ConversationTurn,
         maxCharactersPerPage: Int = GlassesTextPaginator.defaultMaxCharactersPerPage
     ) -> [String] {
+        // **Physical-retest forensic fix.** A direct Personal AI answer
+        // (`SuggestedReply.isDirectAnswer`) is self-contained — it already
+        // carries its own source text AND Ukrainian gloss, produced by
+        // `directAnswerReplies` independently of whatever this turn's own
+        // `ukrainianTranslation` is. It must not be gated on that field:
+        // `ConversationTurn.liveConversationTurn` structurally forces
+        // `ukrainianTranslation` to `nil` whenever `detectedLanguage` is
+        // Ukrainian (by design — there is nothing to translate), and a
+        // mis-detected source language can just as easily leave it empty
+        // or wrong. Before this fix, EITHER case meant the guard below
+        // discarded a correctly-computed direct answer wholesale — proven
+        // by `PersonalAIG2ReplyEnrichmentCompositionTests
+        // .productionCompositionUkrainianDirectQuestion`, which failed
+        // against the pre-fix code with `pages == []` despite the reply
+        // itself being generated correctly. This is very likely the actual
+        // mechanism behind "the personalized answer never appears on G2" —
+        // the OLD reply from a prior turn simply never gets replaced.
+        //
+        // Scoped to turns WITHOUT a translation (an Ask Personal AI turn
+        // never has one; a misdetected one may not). A translated turn
+        // keeps its normal layout — the conversation header (what was said
+        // + its translation) stays, and the direct answer is labelled
+        // "Personal AI:" inside the reply block below.
+        if !hasTranslation(turn),
+           let direct = turn.suggestedReplies.first(where: \.isDirectAnswer),
+           !direct.originalLanguageText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let block = "Personal AI:\n\(direct.originalLanguageText)\nUA: \(direct.ukrainianText)"
+            guard block.count > maxCharactersPerPage else { return [block] }
+            return GlassesTextPaginator.pages(for: block, maxCharactersPerPage: maxCharactersPerPage, overlapWordCount: 0)
+        }
+
         guard let translation = turn.ukrainianTranslation?.trimmingCharacters(in: .whitespacesAndNewlines),
               !translation.isEmpty
         else {
@@ -101,9 +132,15 @@ enum GlassesPresentationLayer {
         }
 
         // A single reply: one bilingual page, header + reply, no numbering
-        // — same shape as before minus the "Reply 1:" label.
+        // — same shape as before minus the "Reply 1:" label. A direct
+        // Personal AI answer ("Як мене звати?" → "Тебе звати Олег.") is
+        // always exactly one reply (see `directAnswerReplies`) and lands
+        // here naturally; it gets its own label so it never reads as a
+        // thing to say to the other person.
         if validReplies.count == 1, let only = validReplies.first {
-            let block = "\(only.originalLanguageText)\nUA: \(only.ukrainianText)"
+            let block = only.isDirectAnswer
+                ? "Personal AI:\n\(only.originalLanguageText)\nUA: \(only.ukrainianText)"
+                : "\(only.originalLanguageText)\nUA: \(only.ukrainianText)"
             let combined = header + "\n\n" + block
             guard combined.count > maxCharactersPerPage else { return [combined] }
             return GlassesTextPaginator.pages(for: combined, maxCharactersPerPage: maxCharactersPerPage, overlapWordCount: 0)
@@ -228,6 +265,17 @@ enum GlassesPresentationLayer {
         for turn: ConversationTurn,
         maxCharactersPerPage: Int = GlassesTextPaginator.defaultMaxCharactersPerPage
     ) -> [String] {
+        // Same translation-independence fix as `pages(for:)` above — see
+        // its doc comment for the proven mechanism this addresses — and the
+        // same scope: only for a turn without a translation.
+        if !hasTranslation(turn),
+           let direct = turn.suggestedReplies.first(where: \.isDirectAnswer),
+           !direct.originalLanguageText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let block = "Personal AI:\n\(direct.originalLanguageText)\nUA: \(direct.ukrainianText)"
+            guard block.count > maxCharactersPerPage else { return [block] }
+            return GlassesTextPaginator.pages(for: block, maxCharactersPerPage: maxCharactersPerPage, overlapWordCount: 0)
+        }
+
         guard let translation = turn.ukrainianTranslation?.trimmingCharacters(in: .whitespacesAndNewlines),
               !translation.isEmpty
         else {
@@ -269,6 +317,12 @@ enum GlassesPresentationLayer {
         )
     }
 
+    /// Whether the turn carries a non-empty Ukrainian translation — the
+    /// condition every translated layout below already guards on.
+    private static func hasTranslation(_ turn: ConversationTurn) -> Bool {
+        !(turn.ukrainianTranslation ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     /// Meeting Mode: one swipe page per reply, each carrying the compact
     /// `UA: <translation>` line (translation stays visible on every page —
     /// same invariant as before) plus the reply's source text and gloss.
@@ -276,7 +330,10 @@ enum GlassesPresentationLayer {
     private static func replyPages(translation: String, validReplies: [SuggestedReply], maxCharactersPerPage: Int) -> [String] {
         let compactHeader = "UA: \(translation)"
         return validReplies.flatMap { reply -> [String] in
-            let combined = compactHeader + "\n\n" + "\(reply.originalLanguageText)\nUA: \(reply.ukrainianText)"
+            let replyBlock = reply.isDirectAnswer
+                ? "Personal AI:\n\(reply.originalLanguageText)\nUA: \(reply.ukrainianText)"
+                : "\(reply.originalLanguageText)\nUA: \(reply.ukrainianText)"
+            let combined = compactHeader + "\n\n" + replyBlock
             guard combined.count > maxCharactersPerPage else { return [combined] }
             return GlassesTextPaginator.pages(for: combined, maxCharactersPerPage: maxCharactersPerPage, overlapWordCount: 0)
         }
