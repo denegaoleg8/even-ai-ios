@@ -187,7 +187,22 @@ struct MemoryRetriever: Sendable {
                 if !selected.isEmpty { return selected }
             }
             return Self.boundedFallback(candidates, query: query)
-        case .personalChat, .voiceAssistant:
+        case .personalChat:
+            // AI Chat (and G2's explicit Ask AI, which deliberately queries as
+            // `.personalChat`): unlike G2's ambient replies there is no
+            // capable-model relevance judge guaranteed downstream — the
+            // heuristic tier states whatever it receives as a fact. So only
+            // records whose own stated subject IS the question's topic are
+            // admitted: "What is my hobby?" ↔ "Моє хобі — плавання.", never
+            // "What is my job?" ↔ that same hobby record. No on-topic record
+            // → nothing admitted, so a missing fact yields no candidate
+            // rather than an unrelated one.
+            guard let topic = PersonalQuestionShape.selfQuestionTopic(query.text) else { return connectedResult }
+            let onTopic = scored.map(\.memory).filter {
+                PersonalTopicMatch.factSubject(of: $0.record.canonicalContent, matches: topic)
+            }
+            return Self.boundedFallback(onTopic, query: query)
+        case .voiceAssistant:
             return connectedResult
         }
     }
@@ -265,6 +280,16 @@ enum PersonalQuestionShape {
         "ty", "twoj", "twoja", "twoje", "twoim", "twojej", "ciebie", "cie", "tobie",
     ]
 
+    /// First-person counterpart, for `asksAboutOneself` (`.personalChat`
+    /// only — see that function's own doc comment for why the surfaces
+    /// need different pronoun person, not just a different surface flag).
+    /// Symmetric with `secondPersonMarkers` above, same three languages.
+    private static let firstPersonMarkers: [String] = [
+        "my", "mine", "myself",
+        "ich", "mein", "meine", "meinen", "meiner", "meines", "mir", "mich",
+        "ja", "moj", "moja", "moje", "moim", "mojej", "mnie", "siebie",
+    ]
+
     /// WH-question starters ("what"/"how"/"where"/"which" and equivalents)
     /// — NOT yes/no starters ("do you", "are you", "can you", …), which ask
     /// for a yes/no/opinion answer, not a description of the listener.
@@ -327,6 +352,55 @@ enum PersonalQuestionShape {
     private static let secondPersonPossessives: Set<String> = [
         "your", "dein", "deine", "deinen", "deiner", "deines",
         "twoj", "twoja", "twoje", "twoim", "twojej",
+    ]
+
+    /// **`.personalChat`'s own counterpart to `asksAboutTheListener`.**
+    /// Same WH-starter requirement, but FIRST-person markers ("my"/"mine"),
+    /// not second-person ("you"/"your") — a G2 turn is the OTHER PERSON
+    /// asking the wearer "what's YOUR hobby?"; an AI Chat turn is the user
+    /// asking their own assistant "what's MY hobby?" — grammatically the
+    /// mirror image, not the same shape. `asksAboutTheListener` alone would
+    /// never fire for ordinary AI Chat phrasing ("What is my hobby?" has no
+    /// "you"/"your" token at all) — this is why widening the SURFACE gate
+    /// alone (below, in `retrieve`) would not have been sufficient; the
+    /// SHAPE check itself needed a first-person variant too.
+    ///
+    /// Same topic-agnostic, no-keyword-table discipline as `asksAboutTheListener`
+    /// — it inspects grammatical shape only, never what the question is
+    /// about, so it generalizes to any future personal fact without naming
+    /// one. Scoped to the same three languages `whStarters`/`secondPersonMarkers`
+    /// already cover (EN/DE/PL) — no new language added; extending to a
+    /// Ukrainian-PHRASED query is a separate, not-yet-evidenced need.
+    ///
+    /// The WH-starter must be the utterance's whole FIRST WORD, not merely a
+    /// prefix of it — "Could my…" (Polish "co"), "Would…"/"Wo…" (German
+    /// "wo"), "However my…" ("how"), "Wasn't my…" ("was") are not
+    /// WH-questions. (`asksAboutTheListener` is deliberately left as is.)
+    static func asksAboutOneself(_ text: String) -> Bool {
+        let tokens = words(text)
+        guard let first = tokens.first, whStarters.contains(first) else { return false }
+        return tokens.contains { firstPersonMarkers.contains($0) }
+    }
+
+    /// The words naming WHAT a first-person self-question asks about —
+    /// "What is my hobby?" → ["hobby"], "What is my favorite coffee?" →
+    /// ["favorite", "coffee"], "Was ist mein Hobby?" → ["hobby"]. `nil` when
+    /// the message is not a self-question (`asksAboutOneself`) or names no
+    /// topic after a first-person possessive ("What did I tell you about
+    /// myself?") — such a question cannot be matched to one specific fact.
+    static func selfQuestionTopic(_ text: String) -> [String]? {
+        guard asksAboutOneself(text) else { return nil }
+        let tokens = words(text)
+        guard let index = tokens.firstIndex(where: { firstPersonPossessives.contains($0) }) else { return nil }
+        let topic = Array(tokens[(index + 1)...].prefix(3))
+        return topic.isEmpty ? nil : topic
+    }
+
+    /// The possessive subset of `firstPersonMarkers` — the word right before
+    /// the thing being asked about ("my HOBBY", "mein HOBBY", "moje HOBBY").
+    private static let firstPersonPossessives: Set<String> = [
+        "my", "mein", "meine", "meinen", "meiner", "meines",
+        "moj", "moja", "moje", "moim", "mojej",
     ]
 
     private static func words(_ text: String) -> [String] {

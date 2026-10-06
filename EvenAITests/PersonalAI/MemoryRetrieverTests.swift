@@ -348,3 +348,130 @@ struct G2ListenerTopicRetrieverTests {
         #expect(!PersonalTopicMatch.factSubject(of: "Я працюю над проєктом Aurora.", matches: ["project"]))
     }
 }
+
+// MARK: - AI Chat self-question retrieval is topic-matched (wrong-fact regression)
+
+/// Audit finding: the `.personalChat` fallback admitted the top-3 records by
+/// score (recency-dominated) for ANY "what … my …" question, and the
+/// heuristic tier then stated the first extractable value — so "What is my
+/// job?" / "What is my name?" were answered with the stored HOBBY
+/// ("плавання"), and with two facts, with whichever was stored last. These
+/// run the REAL `PersonalAIService` → `DefaultPersonalAIContextBuilder` →
+/// `MemoryRetriever` → `HeuristicPersonalAIModelProvider` path, facts stored
+/// through the real AI Chat send/extraction path, questions asked in a NEW
+/// conversation.
+@MainActor
+@Suite("Personal AI: AI Chat self-question retrieval is topic-matched")
+struct AIChatTopicMatchedRetrievalTests {
+
+    private struct Answer {
+        var admitted: [String]
+        var reply: String
+    }
+
+    private func service(_ store: InMemoryPersonalMemoryStore, _ provider: any PersonalAIModelProviding) -> PersonalAIService {
+        PersonalAIService(
+            store: store,
+            contextBuilder: DefaultPersonalAIContextBuilder(store: store),
+            modelProvider: provider,
+            conversationStore: InMemoryPersonalAIConversationStore()
+        )
+    }
+
+    /// What retrieval admits for `question` (captured request) and what the
+    /// real heuristic tier finally answers, after `facts` were stated.
+    private func ask(_ question: String, after facts: [String]) async throws -> Answer {
+        let recorder = FakePersonalAIModelProvider(reply: "ok")
+        let capture = service(InMemoryPersonalMemoryStore(), recorder)
+        for fact in facts { await capture.send(fact) }
+        await capture.startNewConversation()
+        await capture.send(question)
+        let admitted = try #require(await recorder.lastRequest).personalContext.relevantMemories.map(\.canonicalContent)
+
+        let heuristic = service(InMemoryPersonalMemoryStore(), HeuristicPersonalAIModelProvider())
+        for fact in facts { await heuristic.send(fact) }
+        await heuristic.startNewConversation()
+        await heuristic.send(question)
+        let reply = heuristic.messages.last { $0.role == .assistant }?.text ?? ""
+        return Answer(admitted: admitted, reply: reply)
+    }
+
+    private let hobby = "Моє хобі — плавання."
+    private let coffee = "Моя улюблена кава — капучино."
+    private let job = "Моя посада — інженер."
+    private let name = "Мене звати Олег."
+
+    // A — the plural form of the topic still reaches the right fact
+    // (singular "What is my hobby?" is covered by the persistence suite).
+    @Test("A: 'What are my hobbies?' still finds the Ukrainian hobby fact")
+    func pluralTopicStillMatches() async throws {
+        let answer = try await ask("What are my hobbies?", after: [hobby])
+        #expect(answer.admitted == [hobby])
+        #expect(answer.reply.contains("плавання"))
+    }
+
+    @Test("B: hobby stored → 'What is my job?' never gets the hobby")
+    func jobQuestionDoesNotGetHobby() async throws {
+        let answer = try await ask("What is my job?", after: [hobby])
+        #expect(!answer.admitted.contains(hobby))
+        #expect(!answer.reply.contains("плавання"), "reply was: \(answer.reply)")
+    }
+
+    @Test("C: hobby stored → 'What is my name?' never gets the hobby")
+    func nameQuestionDoesNotGetHobby() async throws {
+        let answer = try await ask("What is my name?", after: [hobby])
+        #expect(!answer.admitted.contains(hobby))
+        #expect(!answer.reply.contains("плавання"), "reply was: \(answer.reply)")
+    }
+
+    @Test("D: hobby + job + name stored → each question gets its own fact")
+    func eachQuestionGetsItsOwnFact() async throws {
+        let facts = [hobby, job, name]
+
+        let hobbyAnswer = try await ask("What is my hobby?", after: facts)
+        #expect(hobbyAnswer.reply.contains("плавання"), "reply was: \(hobbyAnswer.reply)")
+        #expect(!hobbyAnswer.reply.contains("інженер") && !hobbyAnswer.reply.contains("Олег"))
+
+        let jobAnswer = try await ask("What is my job?", after: facts)
+        #expect(jobAnswer.reply.contains("інженер"), "reply was: \(jobAnswer.reply)")
+        #expect(!jobAnswer.reply.contains("плавання"))
+
+        let nameAnswer = try await ask("What is my name?", after: facts)
+        #expect(nameAnswer.reply.contains("Олег"), "reply was: \(nameAnswer.reply)")
+        #expect(!nameAnswer.reply.contains("плавання"))
+    }
+
+    @Test("D: with two 'my X — Y' facts, the hobby question admits only the hobby — not whichever was stored last")
+    func twoCopulaFactsSelectByTopicNotRecency() async throws {
+        let answer = try await ask("What is my hobby?", after: [hobby, coffee])   // coffee is newer
+        #expect(answer.admitted == [hobby])
+        #expect(answer.reply.contains("плавання"))
+        #expect(!answer.reply.contains("капучино"))
+    }
+
+    @Test("E: no fact about the asked topic → no unrelated fact is admitted or stated")
+    func missingFactYieldsNothingUnrelated() async throws {
+        let jobAnswer = try await ask("What is my job?", after: [hobby, coffee])
+        #expect(jobAnswer.admitted.isEmpty)
+        #expect(!jobAnswer.reply.contains("плавання") && !jobAnswer.reply.contains("капучино"), "reply was: \(jobAnswer.reply)")
+
+        // A question that names no specific topic cannot be matched to one fact.
+        let vague = try await ask("What did I tell you about myself?", after: [hobby, coffee])
+        #expect(vague.admitted.isEmpty)
+        #expect(!vague.reply.contains("плавання") && !vague.reply.contains("капучино"))
+    }
+
+    @Test("F: WH-starters match whole first words only — no prefix false positives")
+    func whStarterIsAWholeWord() {
+        for text in ["Could my flight be delayed?", "Would my plan work?", "However my day went fine",
+                     "Wasn't my order shipped?", "Wow my hobby is great", "Cool my hobby"] {
+            #expect(!PersonalQuestionShape.asksAboutOneself(text), "\(text)")
+            #expect(PersonalQuestionShape.selfQuestionTopic(text) == nil, "\(text)")
+        }
+        #expect(PersonalQuestionShape.asksAboutOneself("What is my hobby?"))
+        #expect(PersonalQuestionShape.asksAboutOneself("Was ist mein Hobby?"))
+        #expect(PersonalQuestionShape.selfQuestionTopic("What is my hobby?") == ["hobby"])
+        #expect(PersonalQuestionShape.selfQuestionTopic("Was ist mein Hobby?") == ["hobby"])
+        #expect(PersonalQuestionShape.selfQuestionTopic("What did I tell you about myself?") == nil)
+    }
+}

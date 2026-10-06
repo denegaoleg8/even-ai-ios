@@ -90,6 +90,37 @@ struct HeuristicPersonalAIModelProvider: PersonalAIModelProviding {
         } else if let memory = context.relevantMemories.first, Self.connectsToMessage(memory, message) {
             lines.append(Self.attributedQuote(memory.canonicalContent, language: language))
             usedPersonalization = true
+        } else if let topic = PersonalQuestionShape.selfQuestionTopic(message),
+                  let candidate = Self.extractableSelfFact(from: context.relevantMemories, topic: topic) {
+            // Cross-language self-question (physical report: "Моє хобі —
+            // плавання." stored in one AI Chat session, "What is my
+            // hobby?" asked in a NEW English session — retrieval now
+            // admits the fact via `MemoryRetriever`'s own `.personalChat`
+            // fallback, see that type's own doc comment, but THIS
+            // (heuristic, no-NLU) tier's ordinary `connectsToMessage`
+            // re-check above is itself purely lexical and would reject the
+            // exact same cross-language pair a SECOND time — the tier
+            // physically confirmed to answer whenever FoundationModels/
+            // remote are unavailable would otherwise fall straight to the
+            // generic `.howIdApproach` filler below, exactly matching the
+            // reported physical symptom.
+            //
+            // `context.relevantMemories` can also hold records admitted for
+            // other reasons (e.g. recent-conversation continuity), so this
+            // tier — which states whatever it picks as a fact — only uses a
+            // record whose own subject IS the question's topic
+            // (`PersonalTopicMatch`, the same check `MemoryRetriever`'s
+            // `.personalChat` fallback applies): "What is my job?" never
+            // gets the hobby value. `extractableSelfFact` reuses the SAME
+            // value extractor the fact was stored with
+            // (`HeuristicMemoryExtractor.copulaValue`) — never a new
+            // extraction mechanism, never a keyword table. The VALUE
+            // itself is presented as-is (this tier has no translation
+            // capability — only a real model, FoundationModels or remote,
+            // can render it in the question's own language); it is never
+            // invented, never paraphrased.
+            lines.append(Self.text(.onFile, language, value: candidate))
+            usedPersonalization = true
         }
 
         // 3. Reflect an earlier conversation if one is relevant — same
@@ -198,6 +229,21 @@ struct HeuristicPersonalAIModelProvider: PersonalAIModelProviding {
     /// language — nothing here is specific to names or to Ukrainian.
     static func attributedQuote(_ content: String, language: ResponseLanguage) -> String {
         Self.text(.mentionedBefore, language, value: content)
+    }
+
+    /// The value of the first ALREADY-RETRIEVED "my <subject> — <value>"
+    /// memory whose subject is the question's own `topic`
+    /// (`PersonalTopicMatch`) — never merely the first/newest fact that has
+    /// some value. `nil` when no retrieved record is about that topic —
+    /// callers must fall through to the generic path, never fabricate a
+    /// value or substitute a different fact.
+    static func extractableSelfFact(from memories: [MemoryRecord], topic: [String]) -> String? {
+        for memory in memories where PersonalTopicMatch.factSubject(of: memory.canonicalContent, matches: topic) {
+            if let value = HeuristicMemoryExtractor.copulaValue(in: memory.canonicalContent) {
+                return value
+            }
+        }
+        return nil
     }
 
     // MARK: - Direct profile answers
