@@ -281,7 +281,18 @@ struct EvenAIApp: App {
             // this pass falling through to ordinary suggested-reply
             // drafting once its own grace window elapses.
             askPersonalAIProvider: PersonalAIContainer.live.modelProvider,
-            contextCache: cache
+            contextCache: cache,
+            // Personal AI → G2 V2 — the one isolated boundary (see
+            // `PersonalAIKnowledgeAdapter`'s own doc comment). Wired ONLY
+            // here, not into the local/immediate decorator above: the
+            // local pass stays exactly as fast as the accepted baseline
+            // (bare context, zero retrieval latency); only this
+            // already-asynchronous, already-grace-windowed remote pass
+            // ever resolves knowledge, over the SAME shared
+            // `PersonalAIContainer.live.contextBuilder` AI Chat itself
+            // uses — one store, one retrieval implementation, no second
+            // memory path.
+            knowledgeAdapter: PersonalAIKnowledgeAdapter(contextBuilder: PersonalAIContainer.live.contextBuilder)
         )
     }
 

@@ -66,6 +66,16 @@ struct PersonalAIContextEnrichingSuggestedReplyGenerator: SuggestedReplyGenerati
     /// production wiring passes a cache explicitly shared between both
     /// instances.
     private let contextCache: PersonalAIContextCache
+    /// **Personal AI → G2 V2 — the one isolated boundary.** See
+    /// `PersonalAIKnowledgeAdapter`'s own doc comment for the full
+    /// architecture. `nil` (the default) is the exact pre-V2 shape: every
+    /// existing call site (tests, the local/immediate decorator instance —
+    /// see `EvenAIApp.init()`) keeps compiling and behaving byte-for-byte
+    /// unchanged. Only `EvenAIApp`'s REMOTE decorator construction passes
+    /// one — the local/immediate pass stays exactly as fast as the accepted
+    /// baseline; only the already-asynchronous, already-grace-windowed
+    /// remote pass ever waits on knowledge resolution.
+    private let knowledgeAdapter: (any PersonalAIKnowledgeResolving)?
 
     init(
         base: any SuggestedReplyGenerating,
@@ -74,7 +84,8 @@ struct PersonalAIContextEnrichingSuggestedReplyGenerator: SuggestedReplyGenerati
         conversationProfile: @escaping @Sendable () -> ConversationProfile,
         config: PersonalAIReplyEnrichmentConfig = .default,
         askPersonalAIProvider: (any PersonalAIModelProviding)? = nil,
-        contextCache: PersonalAIContextCache = PersonalAIContextCache()
+        contextCache: PersonalAIContextCache = PersonalAIContextCache(),
+        knowledgeAdapter: (any PersonalAIKnowledgeResolving)? = nil
     ) {
         self.base = base
         self.contextBuilder = contextBuilder
@@ -83,6 +94,7 @@ struct PersonalAIContextEnrichingSuggestedReplyGenerator: SuggestedReplyGenerati
         self.config = config
         self.askPersonalAIProvider = askPersonalAIProvider
         self.contextCache = contextCache
+        self.knowledgeAdapter = knowledgeAdapter
     }
 
     func generateReplies(for turn: ConversationTurn, context: SuggestedReplyContext) async throws -> [SuggestedReply] {
@@ -171,10 +183,52 @@ struct PersonalAIContextEnrichingSuggestedReplyGenerator: SuggestedReplyGenerati
         // Nothing below this point is deleted: `enrichmentBlock`,
         // `resolvePersonalContext`, `PersonalAIContextCache`, and every
         // retrieval/grounding/anti-fabrication mechanism they call remain
-        // in place, still directly unit-tested, ready to be re-attached
-        // through a single, explicit adapter boundary in a V2 redesign
-        // rather than through this ambient path.
-        return try await base.generateReplies(for: turn, context: context)
+        // in place, still directly unit-tested, available for a future
+        // caller — just not this ambient path anymore.
+        //
+        // --- V2: PersonalAIKnowledgeAdapter — OPTIONAL enrichment ------
+        // `knowledgeAdapter` is `nil` everywhere except `EvenAIApp`'s
+        // REMOTE decorator construction (see this type's own doc comment
+        // on the property). When absent, or when resolution finds/returns
+        // nothing, this is IDENTICAL to the line above — the exact
+        // accepted baseline, byte-for-byte. `resolve(_:)` never throws
+        // (see `PersonalAIKnowledgeResolving`'s own contract) and is
+        // scoped to THIS call only — nothing shared, nothing cached across
+        // turns — so a slow/late resolution can only ever affect THIS
+        // turn's own result, never a later one.
+        guard let knowledgeAdapter else {
+            return try await base.generateReplies(for: turn, context: context)
+        }
+        let knowledge = await knowledgeAdapter.resolve(
+            PersonalKnowledgeQuery(
+                currentUtterance: turn.originalText,
+                translatedUtterance: turn.ukrainianTranslation,
+                recentConversation: context.recentTurns.map(\.originalText),
+                now: Date()
+            )
+        )
+        try Task.checkCancellation()
+        #if DEBUG
+        DiagnosticTrace.log(
+            "G2_PERSONAL_KNOWLEDGE",
+            "turnID=\(turn.id) retrievalAttempted=yes selectedCount=\(knowledge.facts.count)"
+        )
+        #endif
+        guard !knowledge.isEmpty else {
+            #if DEBUG
+            DiagnosticTrace.log("G2_PERSONAL_ENRICHMENT", "turnID=\(turn.id) knowledgeInjected=no factCount=0")
+            #endif
+            return try await base.generateReplies(for: turn, context: context)
+        }
+
+        var enriched = context
+        enriched.personalAIContext = PersonalAIKnowledgeRenderer.replyBlock(
+            from: knowledge, profile: conversationProfile()
+        )
+        #if DEBUG
+        DiagnosticTrace.log("G2_PERSONAL_ENRICHMENT", "turnID=\(turn.id) knowledgeInjected=yes factCount=\(knowledge.facts.count)")
+        #endif
+        return try await base.generateReplies(for: turn, context: enriched)
     }
 
     /// The rendered prose block plus its structured companion — see
@@ -687,6 +741,29 @@ enum PersonalAIReplyContextRenderer {
         case .conversation, .auto:
             return "Setting: a one-to-one conversation."
         }
+    }
+}
+
+/// **Personal AI → G2 V2.** `PersonalAIKnowledgeAdapter`'s small counterpart
+/// to `PersonalAIReplyContextRenderer.replyBlock` — frames `ResolvedPersonalFact`
+/// values (never a `MemoryRecord`, never storage/provenance) as the SAME
+/// "private notes" block shape `PersonalAIModelReplyGenerator`'s prompt
+/// already expects, using the identical, already-tested anti-fabrication
+/// framing sentence. Deliberately does not depend on `PersonalAIContext`,
+/// `PersonalAIContextRenderer`, rules, or style — those all stay behind the
+/// adapter boundary; this only turns a short list of already-resolved
+/// values into text.
+enum PersonalAIKnowledgeRenderer {
+    static func replyBlock(from knowledge: ResolvedPersonalKnowledge, profile: ConversationProfile) -> String {
+        guard !knowledge.isEmpty else { return "" }
+        let facts = knowledge.facts.map { "- \($0.value)" }.joined(separator: "\n")
+        return [
+            "Private notes about the person you are drafting replies for. If what the other person just said is genuinely asking about something these notes cover, use that specific fact as the actual content of the reply — not just its wording. If the notes don't relate to what was just said, ignore them completely. Never invent anything beyond what is written here, and never mention that you have these notes.",
+            facts,
+            PersonalAIReplyContextRenderer.profileGuidance(for: profile),
+        ]
+        .filter { !$0.isEmpty }
+        .joined(separator: "\n\n")
     }
 }
 

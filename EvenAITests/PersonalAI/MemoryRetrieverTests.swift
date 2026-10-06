@@ -475,3 +475,93 @@ struct AIChatTopicMatchedRetrievalTests {
         #expect(PersonalQuestionShape.selfQuestionTopic("What did I tell you about myself?") == nil)
     }
 }
+
+// MARK: - G2 listener questions get the asked-about fact, end to end through the reply decorator
+
+/// Audit finding (physical G2): the `.g2Replies` fallback filled its 3 slots
+/// purely by score, so the three higher-importance `.profile` facts (name,
+/// city, job) were injected into the remote reply generation for EVERY
+/// listener question — "What are your hobbies?" never reached the stored
+/// hobby. These drive the REAL G2 decorator with the REAL
+/// `PersonalAIKnowledgeAdapter` (the device's remote-pass shape), facts
+/// stored through the real AI Chat send/extraction path, and read what the
+/// remote generator actually receives.
+@MainActor
+@Suite("Personal AI: G2 listener questions get the asked-about fact")
+struct G2ListenerTopicRetrievalTests {
+
+    private let name = "Мене звати Олег."
+    private let city = "Я живу в Києві."
+    private let job = "Моя посада — інженер."
+    private let hobby = "Моє хобі — плавання."
+
+    private func storedFacts(_ facts: [String]) async -> InMemoryPersonalMemoryStore {
+        let store = InMemoryPersonalMemoryStore()
+        let chat = PersonalAIService(
+            store: store,
+            contextBuilder: DefaultPersonalAIContextBuilder(store: store),
+            modelProvider: FakePersonalAIModelProvider(reply: "ok"),
+            conversationStore: InMemoryPersonalAIConversationStore()
+        )
+        for fact in facts { await chat.send(fact) }
+        return store
+    }
+
+    /// The facts the remote G2 generator receives for one listener turn.
+    private func injectedFacts(for question: String, store: InMemoryPersonalMemoryStore, among facts: [String]) async throws -> Set<String> {
+        let builder = DefaultPersonalAIContextBuilder(store: store)
+        let base = FakeSuggestedReplyGenerator(defaultReplies: [SuggestedReply(originalLanguageText: "ok", ukrainianText: "ok", ordering: 0)])
+        let sut = PersonalAIContextEnrichingSuggestedReplyGenerator(
+            base: base,
+            contextBuilder: builder,
+            ownerID: { "owner" },
+            conversationProfile: { .conversation },
+            knowledgeAdapter: PersonalAIKnowledgeAdapter(contextBuilder: builder)
+        )
+        let turn = ConversationTurn.liveConversationTurn(originalText: question, detectedLanguage: "en-US", ukrainianTranslation: nil)
+        _ = try await sut.generateReplies(for: turn, context: SuggestedReplyContext())
+        let block = try #require(await base.calls.last).context.personalAIContext ?? ""
+        return Set(facts.filter { block.contains($0.replacingOccurrences(of: ".", with: "")) })
+    }
+
+    @Test("'What are your hobbies?' with name, city and job also stored → the hobby reaches generation, the profile facts don't crowd it out")
+    func hobbyQuestionGetsHobbyDespiteProfileFacts() async throws {
+        let facts = [name, city, job, hobby]
+        let store = await storedFacts(facts)
+        let injected = try await injectedFacts(for: "What are your hobbies?", store: store, among: facts)
+        #expect(injected == [hobby], "injected: \(injected)")
+    }
+
+    @Test("the same store, asked the hobby question twice — the hobby still wins (no recency lock-in by previously used facts)")
+    func hobbyStillWinsAfterOtherFactsWereUsed() async throws {
+        let facts = [name, city, job, hobby]
+        let store = await storedFacts(facts)
+        _ = try await injectedFacts(for: "What's your name?", store: store, among: facts)    // marks profile facts as used
+        let injected = try await injectedFacts(for: "What are your hobbies?", store: store, among: facts)
+        #expect(injected == [hobby], "injected: \(injected)")
+    }
+
+    @Test("unchanged: a listener question naming NO topic keeps the broad selection (documented limitation — profile facts fill the bound)")
+    func noTopicQuestionKeepsBroadSelection() async throws {
+        let facts = [name, city, job, hobby]
+        let store = await storedFacts(facts)
+        let injected = try await injectedFacts(for: "What do you do in your free time?", store: store, among: facts)
+        #expect(injected == [name, city, job], "injected: \(injected)")
+    }
+
+    @Test("unchanged: a named topic with no matching record keeps the broad selection ('job' ≠ 'посада' across languages)")
+    func unmatchedTopicKeepsBroadSelection() async throws {
+        let facts = [name, city, job, hobby]
+        let store = await storedFacts(facts)
+        let injected = try await injectedFacts(for: "What is your job?", store: store, among: facts)
+        #expect(injected == [name, city, job], "injected: \(injected)")
+    }
+
+    @Test("unchanged: a yes/no listener question still injects nothing")
+    func yesNoQuestionStillInjectsNothing() async throws {
+        let facts = [name, city, job, hobby]
+        let store = await storedFacts(facts)
+        let injected = try await injectedFacts(for: "Do you like swimming?", store: store, among: facts)
+        #expect(injected.isEmpty, "injected: \(injected)")
+    }
+}
