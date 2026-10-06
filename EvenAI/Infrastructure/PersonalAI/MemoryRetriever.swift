@@ -46,6 +46,12 @@ struct MemoryRetriever: Sendable {
         var recordVectors: [UUID: [Float]]
     }
 
+    /// Bound on how many records the `.g2Replies` listener-question fallback
+    /// below may admit past the lexical gate, per turn. Small and fixed —
+    /// "a capable model may judge a handful of candidates," never "dump the
+    /// memory store."
+    static let semanticCandidateBound = 3
+
     func retrieve(
         _ query: RetrievalQuery,
         from records: [MemoryRecord],
@@ -54,7 +60,14 @@ struct MemoryRetriever: Sendable {
         let queryText = ([query.text] + query.recentContext).joined(separator: " ")
         let queryTokens = TextSimilarity.tokenSet(queryText)
 
-        let scored: [ScoredMemory] = records.compactMap { record in
+        // Every eligible record with its score AND its topical-connection
+        // verdict: the admission rule below is unchanged, and the
+        // `.g2Replies` fallback after it can see the non-connected records.
+        struct Scored {
+            var memory: ScoredMemory
+            var hasTopicalConnection: Bool
+        }
+        let scored: [Scored] = records.compactMap { record in
             guard record.isRetrievable(now: query.now) else { return nil }
             guard record.scope.appliesTo(surface: query.surface) else { return nil }
             guard record.category != .rules else { return nil } // rules are injected unconditionally, not retrieved
@@ -128,7 +141,6 @@ struct MemoryRetriever: Sendable {
             // carried by importance/recency alone — that is the "don't
             // pollute the prompt" guarantee.
             let hasTopicalConnection = semantic > 0.05 || projectHit || personHit || profileLookupHit
-            guard hasTopicalConnection else { return nil }
 
             let raw = components.values.reduce(0, +)
             let maxPossible = weights.semantic + weights.categoryPrior + weights.recency
@@ -136,10 +148,56 @@ struct MemoryRetriever: Sendable {
                 + weights.projectMatch + weights.personMatch
             let score = raw / maxPossible
 
-            return ScoredMemory(record: record, score: score, components: components)
+            return Scored(memory: ScoredMemory(record: record, score: score, components: components), hasTopicalConnection: hasTopicalConnection)
         }
 
-        return scored
+        let connectedResult = scored
+            .filter(\.hasTopicalConnection)
+            .map(\.memory)
+            .filter { $0.score >= query.minScore }
+            .sorted { $0.score > $1.score }
+            .prefix(query.limit)
+            .map { $0 }
+        guard connectedResult.isEmpty else { return connectedResult }
+
+        switch query.surface {
+        case .g2Replies:
+            // G2 listener-question fallback. No embedding model ships in
+            // production (`NoSemanticScorer`), so a lexical miss cannot judge
+            // "Моє хобі — плавання." relevant to "What do you do in your free
+            // time?". When NOTHING survived the gate and the utterance asks
+            // about the listener (`PersonalQuestionShape.asksAboutTheListener`),
+            // a small bounded set of the account's facts is passed on for the
+            // capable reply model to judge.
+            guard PersonalQuestionShape.asksAboutTheListener(query.text) else { return connectedResult }
+            let candidates = scored.map(\.memory)
+            // A listener question that NAMES a topic ("What are your
+            // hobbies?") gets the records stated about that topic first —
+            // otherwise the bound is filled purely by score, which lets
+            // higher-importance `.profile` facts take every slot for every
+            // question, so a hobby/preference never reaches generation. Only
+            // when a topic is named AND at least one record matches it does
+            // this narrow anything; every other listener question keeps the
+            // broad bounded selection.
+            if let topic = PersonalQuestionShape.listenerQuestionTopic(query.text) {
+                let onTopic = candidates.filter {
+                    PersonalTopicMatch.factSubject(of: $0.record.canonicalContent, matches: topic)
+                }
+                let selected = Self.boundedFallback(onTopic, query: query)
+                if !selected.isEmpty { return selected }
+            }
+            return Self.boundedFallback(candidates, query: query)
+        case .personalChat, .voiceAssistant:
+            return connectedResult
+        }
+    }
+
+    /// The bounded fallback selection: the `semanticCandidateBound`
+    /// highest-scoring candidates, then the usual `minScore` / `limit`.
+    private static func boundedFallback(_ candidates: [ScoredMemory], query: RetrievalQuery) -> [ScoredMemory] {
+        candidates
+            .sorted { $0.score > $1.score }
+            .prefix(semanticCandidateBound)
             .filter { $0.score >= query.minScore }
             .sorted { $0.score > $1.score }
             .prefix(query.limit)
@@ -250,6 +308,88 @@ enum PersonalQuestionShape {
             .filter { !$0.isEmpty }
         return tokens.contains { secondPersonMarkers.contains($0) }
     }
+
+    /// The words naming WHAT a listener question asks about — "What are your
+    /// hobbies?" → ["hobbies"], "What's your favorite coffee?" →
+    /// ["favorite", "coffee"], "Was ist dein Hobby?" → ["hobby"]. `nil` when
+    /// no second-person possessive is followed by a word ("What do you do?",
+    /// "What are you working on?"). Callers gate on `asksAboutTheListener`
+    /// first; this only names the topic, it never decides the shape.
+    static func listenerQuestionTopic(_ text: String) -> [String]? {
+        let tokens = words(text)
+        guard let index = tokens.firstIndex(where: { secondPersonPossessives.contains($0) }) else { return nil }
+        let topic = Array(tokens[(index + 1)...].prefix(3))
+        return topic.isEmpty ? nil : topic
+    }
+
+    /// The possessive subset of `secondPersonMarkers` — "your HOBBY",
+    /// "dein HOBBY", "twoje HOBBY".
+    private static let secondPersonPossessives: Set<String> = [
+        "your", "dein", "deine", "deinen", "deiner", "deines",
+        "twoj", "twoja", "twoje", "twoim", "twojej",
+    ]
+
+    private static func words(_ text: String) -> [String] {
+        text.lowercased()
+            .components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .filter { !$0.isEmpty }
+    }
+}
+
+/// Does a stored "my <subject> — <value>" fact talk about the topic a
+/// question names? Topic-agnostic: compares the fact's subject head
+/// noun ("Моє **хобі** — плавання.", "My favorite **coffee** is …") with the
+/// question's topic words after a script-level normalization — Cyrillic is
+/// transliterated letter by letter, plural endings, doubled letters and
+/// y/i are folded — so "хобі" ↔ "hobby"/"hobbies" match while "job" ↔
+/// "хобі" or "name" ↔ "хобі" never do. No list of topics anywhere; a fact
+/// whose subject is a different word in another language (e.g. "кава" vs
+/// "coffee") simply does not match, rather than guessing.
+enum PersonalTopicMatch {
+    static func factSubject(of content: String, matches topic: [String]) -> Bool {
+        guard let head = subjectHead(of: content) else { return false }
+        let key = comparable(head)
+        return topic.contains { comparable($0) == key }
+    }
+
+    /// The last word of the fact's subject phrase. Located through
+    /// `HeuristicMemoryExtractor.copulaValue` — the same parser that
+    /// recognized the fact when it was stored — so this never re-implements
+    /// that shape; `nil` for any record not shaped "my <subject> — <value>".
+    static func subjectHead(of content: String) -> String? {
+        guard let value = HeuristicMemoryExtractor.copulaValue(in: content), !value.isEmpty,
+              let range = content.range(of: value, options: [.backwards, .caseInsensitive])
+        else { return nil }
+        let subjectWords = content[..<range.lowerBound].lowercased()
+            .components(separatedBy: CharacterSet.letters.inverted)
+            .filter { !$0.isEmpty && !["is", "are"].contains($0) }
+        return subjectWords.last
+    }
+
+    static func comparable(_ word: String) -> String {
+        var s = word.lowercased().map { transliteration[$0] ?? String($0) }.joined()
+        s = s.replacingOccurrences(of: "kh", with: "h").replacingOccurrences(of: "ph", with: "f")
+        if s.hasSuffix("ies"), s.count > 4 {
+            s = String(s.dropLast(3)) + "i"
+        } else if s.hasSuffix("s"), !s.hasSuffix("ss"), s.count > 3 {
+            s = String(s.dropLast())
+        }
+        s = s.replacingOccurrences(of: "y", with: "i")
+        var folded = ""
+        for ch in s where ch != folded.last { folded.append(ch) }
+        return folded
+    }
+
+    /// Letter-by-letter Cyrillic → Latin (Ukrainian national scheme, plus
+    /// the few non-Ukrainian Cyrillic letters). A script table, not a
+    /// vocabulary: it never maps one word to another.
+    private static let transliteration: [Character: String] = [
+        "а": "a", "б": "b", "в": "v", "г": "h", "ґ": "g", "д": "d", "е": "e", "є": "ie",
+        "ж": "zh", "з": "z", "и": "y", "і": "i", "ї": "i", "й": "i", "к": "k", "л": "l",
+        "м": "m", "н": "n", "о": "o", "п": "p", "р": "r", "с": "s", "т": "t", "у": "u",
+        "ф": "f", "х": "h", "ц": "ts", "ч": "ch", "ш": "sh", "щ": "shch", "ь": "", "ю": "iu",
+        "я": "ia", "ы": "y", "э": "e", "ё": "io", "ъ": "", "'": "", "’": "", "ʼ": "",
+    ]
 }
 
 /// Sweeps expired records to `.archived` so `MemoryRetriever` (and therefore
