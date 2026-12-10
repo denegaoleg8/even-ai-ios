@@ -48,9 +48,17 @@ export async function checkAndRecordReplay(
   kv: KVNamespace,
   subject: string,
   operation: string,
-  key: string
+  key: string,
+  nonce?: string
 ): Promise<boolean> {
-  const dedupeKey = await fingerprint(subject, operation, key);
+  // When the client supplies a single-use nonce, dedupe on (subject, nonce):
+  // any re-send of the exact captured request body is rejected, regardless of
+  // operation/key. Without a nonce (older client), fall back to the coarser
+  // (subject, operation, key) window dedupe.
+  const dedupeKey =
+    nonce && nonce.length > 0
+      ? await fingerprint(`nonce\0${subject}\0${nonce}`)
+      : await fingerprint(`${subject}\0${operation}\0${key}`);
   const existing = await kv.get(dedupeKey);
   if (existing !== null) {
     return false; // replay detected
@@ -59,8 +67,8 @@ export async function checkAndRecordReplay(
   return true; // first time seen in this window
 }
 
-async function fingerprint(subject: string, operation: string, key: string): Promise<string> {
-  const data = new TextEncoder().encode(`${subject}\0${operation}\0${key}`);
+async function fingerprint(material: string): Promise<string> {
+  const data = new TextEncoder().encode(material);
   const digest = await crypto.subtle.digest("SHA-256", data);
   const hex = [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
   return `replay:${hex}`;

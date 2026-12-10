@@ -64,6 +64,12 @@ struct ScoredMemory: Identifiable, Hashable, Sendable {
     var record: MemoryRecord
     var score: Double
     var components: [String: Double]
+    /// Admitted by the CURRENT message itself (its words, a named entity, a
+    /// profile question, or the question's own topic) — not merely by
+    /// continuity with the recent conversation. Lets the Personal AI
+    /// fallbacks tell "the question found something" from "only earlier
+    /// turns did".
+    var matchesCurrentMessage: Bool = false
 
     var id: UUID { record.id }
 }

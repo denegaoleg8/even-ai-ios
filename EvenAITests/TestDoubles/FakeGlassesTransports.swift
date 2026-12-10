@@ -317,4 +317,23 @@ actor ControllableGlassesTransport: GlassesTransport {
         currentState = state
         stateContinuation?.yield(state)
     }
+
+    // MARK: - Navigation (single-tap Ask Personal AI / disconnect interplay)
+
+    private var navigationContinuations: [UUID: AsyncStream<GlassesNavigationEvent>.Continuation] = [:]
+    func navigationEvents() async -> AsyncStream<GlassesNavigationEvent> {
+        AsyncStream { continuation in
+            let id = UUID()
+            navigationContinuations[id] = continuation
+            continuation.onTermination = { [weak self] _ in
+                Task { await self?.removeNavigationContinuation(id) }
+            }
+        }
+    }
+    private func removeNavigationContinuation(_ id: UUID) {
+        navigationContinuations.removeValue(forKey: id)
+    }
+    func simulateNavigation(_ event: GlassesNavigationEvent) {
+        for continuation in navigationContinuations.values { continuation.yield(event) }
+    }
 }

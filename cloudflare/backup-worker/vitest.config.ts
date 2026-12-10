@@ -14,6 +14,7 @@ export default defineConfig({
       miniflare: {
         bindings: {
           ALLOW_DEV_IDENTITY: "true",
+          ALLOW_DEV_ATTESTATION: "true",
           R2_ACCESS_KEY_ID: "test-access-key-id",
           R2_SECRET_ACCESS_KEY: "test-secret-access-key",
           R2_S3_ENDPOINT: "https://test-account.r2.cloudflarestorage.com",

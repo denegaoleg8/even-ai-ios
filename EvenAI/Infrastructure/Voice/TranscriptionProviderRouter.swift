@@ -121,10 +121,41 @@ final class TranscriptionProviderRouter: ContinuousTranscribing, @unchecked Send
     /// `.cloud` is currently active (the local transcriber isn't even
     /// running, so there's nothing to reconfigure).
     func applyCurrentLocale() {
-        local.setLocale(resolveLocale())
+        local.setLocale(questionLocale ?? resolveLocale())
+    }
+
+    /// The locale an armed "Ask Personal AI" question is recognized in —
+    /// overrides the conversation's source locale for the on-device
+    /// recognizer until cleared. The source locale is the OTHER person's
+    /// language (EN/DE/PL, never Ukrainian — see `SourceLanguageMode
+    /// .onDeviceLocaleIdentifier`), so without this the wearer's own
+    /// question is transcribed by a recognizer for a language they aren't
+    /// speaking. Never persisted, and cleared by every new session.
+    private(set) var questionLocale: Locale?
+
+    /// Sets (or, with `nil`, clears) `questionLocale` and applies it to
+    /// the running on-device recognizer — `GlassesSpeechTranscriber
+    /// .setLocale(_:)` restarts recognition seamlessly, without toggling
+    /// G2's microphone. Returns whether the on-device recognizer is now
+    /// listening in the requested locale — `false` when the cloud
+    /// transcriber is active (no locale to switch) or the on-device
+    /// recognizer refused it.
+    @discardableResult
+    func setQuestionLocale(_ locale: Locale?) -> Bool {
+        questionLocale = locale
+        guard lastActiveProvider == .onDevice else {
+            DiagnosticTrace.log("STT_QUESTION_LOCALE", "applied=no reason=provider:\(lastActiveProvider?.rawValue ?? "none") requested=\(locale?.identifier ?? "restore")")
+            return false
+        }
+        let target = locale ?? resolveLocale()
+        local.setLocale(target)
+        let applied = local.locale.identifier == target.identifier
+        DiagnosticTrace.log("STT_QUESTION_LOCALE", "applied=\(applied ? "yes" : "no") requested=\(target.identifier) active=\(local.locale.identifier)")
+        return applied
     }
 
     func startTranscribing(pcmUpdates: AsyncStream<Data>) async throws -> AsyncThrowingStream<TranscriptionUpdate, Error> {
+        questionLocale = nil
         local.setLocale(resolveLocale())
         lastCloudFailureReason = nil
         switch mode() {

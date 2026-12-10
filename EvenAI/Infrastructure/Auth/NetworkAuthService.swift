@@ -47,10 +47,40 @@ struct NetworkAuthService: AuthServicing {
         do {
             let body = try JSONEncoder.evenAI.encode(payload)
             let data = try await apiClient.post("auth/signup", body: body)
-            return try JSONDecoder.evenAI.decode(SignupResponseDTO.self, from: data).account.toDomain()
+            let user = try JSONDecoder.evenAI.decode(SignupResponseDTO.self, from: data).account.toDomain()
+            Self.trace(stage: "signup", outcome: "ok", error: nil)
+            return user
         } catch {
+            Self.trace(stage: "signup", outcome: "failed", error: error)
             throw Self.mapError(error)
         }
+    }
+
+    /// Privacy-safe auth diagnostic — endpoint-configured yes/no, HTTP status,
+    /// and the mapped error category ONLY. Never an email, password, token,
+    /// display name, response body, or the backend URL.
+    private static func trace(stage: String, outcome: String, error: Error?) {
+        var line = "stage=\(stage) outcome=\(outcome) endpointConfigured=\(BackendConfiguration.isEndpointConfigured ? "yes" : "no")"
+        if let error {
+            if let client = error as? AuthenticatedAPIClientError {
+                switch client {
+                case .http(let status, let code):
+                    line += " httpStatus=\(status) backendCode=\(code ?? "none")"
+                case .rateLimited(let s):
+                    line += " httpStatus=429 retryAfter=\(s)"
+                case .offline:
+                    line += " transport=offline"
+                case .invalidResponse:
+                    line += " transport=invalidResponse"
+                case .underlying:
+                    line += " transport=underlying"
+                case .notAuthenticated, .sessionExpired:
+                    line += " auth=rejected"
+                }
+            }
+            line += " category=\(mapError(error))"
+        }
+        DiagnosticTrace.log("AUTH", line)
     }
 
     func signIn(email: String, password: String) async throws -> AuthResult {

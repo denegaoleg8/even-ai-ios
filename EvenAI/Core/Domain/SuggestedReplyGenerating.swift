@@ -36,14 +36,32 @@ struct SuggestedReplyContext: Equatable, Sendable {
     /// request", the G2 honouring of `memoryEnabled == false`).
     var personalAIContext: String?
 
+    /// **Structured companion to `personalAIContext`, for a generator with
+    /// no NLU.** `personalAIContext` is free-form prose meant for a
+    /// language model's prompt; a rule-based template engine
+    /// (`LightweightLocalReplyGenerator` — the tier that is actually
+    /// active on real hardware without Apple Intelligence) cannot parse
+    /// prose, so it was structurally unable to ground a reply in memory at
+    /// all, even though retrieval and rendering both worked. This is the
+    /// SAME single most-relevant record `PersonalAIContextEnrichingSuggestedReplyGenerator`
+    /// already selected for the prose block above (via `HeuristicPersonalAIModelProvider
+    /// .connectsToMessage`, the same relevance judgment Personal AI Chat's
+    /// own non-LLM tier already uses) — never a second retrieval, never
+    /// unfiltered memory. `nil` in every case `personalAIContext` is also
+    /// `nil` or empty, plus whenever nothing on file actually connects to
+    /// THIS turn's own text.
+    var personalAIRelevantFact: MemoryRecord?
+
     init(
         recentTurns: [ConversationTurn] = [],
         contextItems: [ContextItem] = [],
-        personalAIContext: String? = nil
+        personalAIContext: String? = nil,
+        personalAIRelevantFact: MemoryRecord? = nil
     ) {
         self.recentTurns = recentTurns
         self.contextItems = contextItems
         self.personalAIContext = personalAIContext
+        self.personalAIRelevantFact = personalAIRelevantFact
     }
 }
 

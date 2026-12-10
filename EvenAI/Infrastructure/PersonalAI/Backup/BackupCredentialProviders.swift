@@ -1,4 +1,8 @@
 import Foundation
+import CryptoKit
+#if canImport(DeviceCheck)
+import DeviceCheck
+#endif
 
 /// **Production default.** No backup credential service (Worker) is deployed,
 /// so no operation can be authorised. `isConfigured == false`; every
@@ -73,6 +77,12 @@ struct WorkerBackupCredentialProvider: BackupCredentialProviding {
         var operation: String
         var key: String
         var ownerTag: String
+        /// A fresh single-use token per request. The Worker's replay dedupe
+        /// keys on `(subject, nonce)` for a mutating operation, so a captured
+        /// request body cannot be re-sent to mint another grant. Additive —
+        /// an older Worker that ignores it falls back to the coarser
+        /// `(subject, operation, key)` window dedupe.
+        var nonce: String
     }
     private struct PresignResponseBody: Decodable {
         var url: URL
@@ -109,7 +119,12 @@ struct WorkerBackupCredentialProvider: BackupCredentialProviding {
         let token = try await identityToken()
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         request.httpBody = try JSONEncoder().encode(
-            PresignRequestBody(operation: operation.rawValue, key: key, ownerTag: authenticatedOwnerTag)
+            PresignRequestBody(
+                operation: operation.rawValue,
+                key: key,
+                ownerTag: authenticatedOwnerTag,
+                nonce: UUID().uuidString
+            )
         )
 
         let data: Data
@@ -166,3 +181,166 @@ struct WorkerBackupCredentialProvider: BackupCredentialProviding {
         )
     }
 }
+
+// MARK: - App Attest — real (Apple DeviceCheck)
+
+/// Real `AppAttestProviding` — thin wrapper over `DCAppAttestService`.
+/// Compiled unconditionally; behaves correctly wherever it runs:
+///
+/// - **Simulator, or a device/signing setup without the App Attest
+///   capability** (this project's current free "Personal Team" signing has
+///   no entitlements file and no App ID capability configured — the same
+///   external prerequisite already tracked for CloudKit): `isSupported()`
+///   returns `false`, and every other call throws `.unsupported` rather than
+///   attempting a real Apple-server round trip.
+/// - **A real device with the capability configured** (a future, separately
+///   approved step — see the Stage-1 audit report): works for real.
+///
+/// **Not instantiated by `PersonalAIContainer.live` today** — R2 stays fully
+/// dormant regardless of this type's presence. Holds no key material; every
+/// key this wraps is Secure-Enclave-resident and managed entirely by the OS.
+struct DeviceAppAttestProvider: AppAttestProviding {
+    #if canImport(DeviceCheck)
+    // `DCAppAttestService` is a reference-type Apple singleton, not marked
+    // `Sendable` by its SDK annotation even though `.shared` is safe to use
+    // concurrently (Apple's own documented usage pattern). `nonisolated(unsafe)`
+    // here only asserts that; it stores no app-held mutable state of its own.
+    private nonisolated(unsafe) let service: DCAppAttestService
+    init(service: DCAppAttestService = .shared) {
+        self.service = service
+    }
+
+    func isSupported() async -> Bool {
+        service.isSupported
+    }
+
+    func generateKey() async throws -> AppAttestKeyID {
+        guard service.isSupported else { throw AppAttestError.unsupported }
+        do {
+            let keyID = try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<String, Error>) in
+                service.generateKey { keyID, error in
+                    if let error { continuation.resume(throwing: error) }
+                    else if let keyID { continuation.resume(returning: keyID) }
+                    else { continuation.resume(throwing: AppAttestError.keyGenerationFailed) }
+                }
+            }
+            return AppAttestKeyID(value: keyID)
+        } catch {
+            throw AppAttestError.keyGenerationFailed
+        }
+    }
+
+    func attestKey(_ keyID: AppAttestKeyID, clientDataHash: Data) async throws -> Data {
+        guard service.isSupported else { throw AppAttestError.unsupported }
+        do {
+            return try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Data, Error>) in
+                service.attestKey(keyID.value, clientDataHash: clientDataHash) { attestation, error in
+                    if let error { continuation.resume(throwing: error) }
+                    else if let attestation { continuation.resume(returning: attestation) }
+                    else { continuation.resume(throwing: AppAttestError.attestationFailed) }
+                }
+            }
+        } catch {
+            throw AppAttestError.attestationFailed
+        }
+    }
+
+    func generateAssertion(_ keyID: AppAttestKeyID, clientDataHash: Data) async throws -> Data {
+        guard service.isSupported else { throw AppAttestError.unsupported }
+        do {
+            return try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Data, Error>) in
+                service.generateAssertion(keyID.value, clientDataHash: clientDataHash) { assertion, error in
+                    if let error { continuation.resume(throwing: error) }
+                    else if let assertion { continuation.resume(returning: assertion) }
+                    else { continuation.resume(throwing: AppAttestError.assertionFailed) }
+                }
+            }
+        } catch {
+            throw AppAttestError.assertionFailed
+        }
+    }
+    #else
+    // A platform with no DeviceCheck framework at all (should not occur for
+    // an iOS target, kept only so this type always compiles everywhere).
+    init() {}
+    func isSupported() async -> Bool { false }
+    func generateKey() async throws -> AppAttestKeyID { throw AppAttestError.unsupported }
+    func attestKey(_ keyID: AppAttestKeyID, clientDataHash: Data) async throws -> Data { throw AppAttestError.unsupported }
+    func generateAssertion(_ keyID: AppAttestKeyID, clientDataHash: Data) async throws -> Data { throw AppAttestError.unsupported }
+    #endif
+}
+
+#if DEBUG
+/// Test/dev double for `AppAttestProviding` — **no Apple server contact, no
+/// Secure Enclave.** Deliberately **asymmetric**, mirroring the actual shape
+/// of real App Attest (a per-key certificate the server checks once at
+/// `attestKey`, then cheap per-request signature checks at
+/// `generateAssertion` — never a value the server could itself forge or that
+/// requires the server to hold a matching secret):
+///
+/// - `generateKey()` mints an in-memory Ed25519 keypair (standing in for a
+///   Secure-Enclave key) and an opaque id for it.
+/// - `attestKey(_:clientDataHash:)` returns `"FAKE-ATTEST-V1" ‖ publicKey(32) ‖
+///   signature(64)` — the "attestation object" a dev-mode Worker verifier
+///   parses to learn this key's public key and confirm it really signed
+///   `clientDataHash`, exactly the once.
+/// - `generateAssertion(_:clientDataHash:)` returns
+///   `"FAKE-ASSERT-V1" ‖ signature(64)` — cheap, using the same keypair the
+///   server already trusts from the attestation step.
+///
+/// This lets every authorization rule that depends on App Attest succeeding
+/// or failing be exercised in tests with real signature verification on both
+/// sides, no shared secret ever crossing the boundary. `#if DEBUG` only,
+/// matching `PersonalAIRemoteDevFlag`'s existing dev-only pattern — does not
+/// exist in a Release binary.
+final class FakeAppAttestProvider: AppAttestProviding, @unchecked Sendable {
+    static let attestationTag = Data("FAKE-ATTEST-V1".utf8)
+    static let assertionTag = Data("FAKE-ASSERT-V1".utf8)
+
+    private let lock = NSLock()
+    private var keys: [AppAttestKeyID: Curve25519.Signing.PrivateKey] = [:]
+
+    var supported = true
+    var failGeneration = false
+    var failAttestation = false
+    var failAssertion = false
+
+    func isSupported() async -> Bool { supported }
+
+    func generateKey() async throws -> AppAttestKeyID {
+        guard supported else { throw AppAttestError.unsupported }
+        guard !failGeneration else { throw AppAttestError.keyGenerationFailed }
+        let id = AppAttestKeyID(value: "fake-\(UUID().uuidString)")
+        store(Curve25519.Signing.PrivateKey(), for: id)
+        return id
+    }
+
+    func attestKey(_ keyID: AppAttestKeyID, clientDataHash: Data) async throws -> Data {
+        guard supported else { throw AppAttestError.unsupported }
+        guard !failAttestation else { throw AppAttestError.attestationFailed }
+        guard let key = storedKey(for: keyID), let signature = try? key.signature(for: clientDataHash) else {
+            throw AppAttestError.attestationFailed
+        }
+        return Self.attestationTag + key.publicKey.rawRepresentation + signature
+    }
+
+    func generateAssertion(_ keyID: AppAttestKeyID, clientDataHash: Data) async throws -> Data {
+        guard supported else { throw AppAttestError.unsupported }
+        guard !failAssertion else { throw AppAttestError.assertionFailed }
+        guard let key = storedKey(for: keyID), let signature = try? key.signature(for: clientDataHash) else {
+            throw AppAttestError.assertionFailed
+        }
+        return Self.assertionTag + signature
+    }
+
+    private func storedKey(for keyID: AppAttestKeyID) -> Curve25519.Signing.PrivateKey? {
+        lock.lock(); defer { lock.unlock() }
+        return keys[keyID]
+    }
+
+    private func store(_ key: Curve25519.Signing.PrivateKey, for keyID: AppAttestKeyID) {
+        lock.lock(); defer { lock.unlock() }
+        keys[keyID] = key
+    }
+}
+#endif

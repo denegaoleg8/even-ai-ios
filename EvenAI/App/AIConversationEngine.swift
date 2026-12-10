@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import os
 
 /// Ambient G2-microphone translation — app-level, not owned by any screen.
 /// G2's own mic stays enabled continuously once started; finalized foreign-
@@ -22,9 +23,9 @@ import Observation
 /// (SwiftUI only vends a `TranslationSession` through that modifier, and it
 /// has to be attached to something that outlives any single screen).
 ///
-/// Stops itself — never silently keeps the mic hot — on two conditions
-/// only: an explicit `stop()` call, or G2 disconnecting
-/// (`observeConnection()`). Deliberately does *not* react to navigation or
+/// Stops itself — never silently keeps the mic hot — on an explicit
+/// `stop()` call, G2 disconnecting (`observeConnection()`), or a Personal AI
+/// session's one question being answered (or never asked). Deliberately does *not* react to navigation or
 /// `scenePhase` — an earlier foreground-only milestone stopped Live
 /// Translation whenever the app left `.active`, which also meant it
 /// stopped the instant the Voice screen was merely navigated away from or
@@ -332,6 +333,155 @@ final class AIConversationEngine {
     /// reset in `start()`, exactly matching "reset the Auto language lock
     /// when a new Live Translation session begins."
     private var autoLockedLanguage: String?
+    /// **Single-tap "Ask Personal AI."** Armed by a G2 `single_tap`
+    /// (`GlassesNavigationEvent.askPersonalAIRequested`), consumed by
+    /// exactly the next FINALIZED utterance (never a partial — see
+    /// `prepareAndDispatch(final:)`, the only place this is read and
+    /// cleared together). One-shot by construction: reading it always
+    /// clears it in the same statement, so there is no separate place
+    /// that could forget to disarm it after a successful consumption.
+    /// Also explicitly reset — logged as a disarm whenever it was
+    /// actually armed — in `start()` and `terminateSession(...)`, so a
+    /// stale arm from a prior/aborted session, a G2 disconnect, or a
+    /// fatal STT failure never lets some later, unrelated utterance
+    /// become an unexpected Personal AI query.
+    private var askPersonalAIArmed = false
+    /// Correlates one armed tap with the turn it produces in the logs.
+    private var askPersonalAIArmID: UUID?
+    /// The utterance that was ALREADY being spoken when the tap arrived
+    /// (when the recognizer couldn't be restarted in the question locale,
+    /// e.g. cloud STT). Its final belongs to the conversation, not to the
+    /// question — see `prepareAndDispatch(final:)`.
+    private var askPersonalAIPreTapUtteranceID: UUID?
+    /// Set when a tap lands while someone is speaking AND the recognizer was
+    /// restarted in the question language. That restart cuts the phrase in
+    /// two: its remainder arrives as a brand-new utterance — the OTHER
+    /// person's words, transcribed in the wearer's language — which used to
+    /// become "the question" (wrong answer). An utterance that starts before
+    /// this deadline MAY be that remainder — or the wearer, who started the
+    /// question right away. It is never dropped on that guess alone (that
+    /// lost real questions: no request at all, "Personal AI…" stuck until the
+    /// arm expired, the wearer had to tap again): it is collected as the
+    /// question's first fragment, marked, and dropped only when more speech
+    /// follows it (`askPersonalAIQuestionLeadsWithPossibleTail`).
+    private var askPersonalAIPreTapTailDeadline: Date?
+    private static let askPersonalAIPreTapTailGrace: TimeInterval = 1.0
+    /// The utterance that started before `askPersonalAIPreTapTailDeadline`.
+    private var askPersonalAIPossibleTailUtteranceID: UUID?
+    /// The collected question starts with a possible tail: if another
+    /// fragment follows, the tail is dropped; if not, it IS the question.
+    /// A lone possible tail waits `askPersonalAIPossibleTailWindowFactor`×
+    /// the continuation window for the question that may still follow.
+    private var askPersonalAIQuestionLeadsWithPossibleTail = false
+    private static let askPersonalAIPossibleTailWindowFactor = 3
+    /// How long resumed speech is waited for before the question is sent.
+    private static let askPersonalAIContinuationSpeechCap: Duration = .seconds(4)
+    /// When the last partial arrived. Partials keep coming while someone is
+    /// talking and stop during the recognizer's ~1.3 s end-of-phrase
+    /// silence — so a recent one means the speaker was still mid-phrase at
+    /// the tap (a tail will follow), an older one means they had already
+    /// stopped (the next speech is the wearer's question).
+    private var lastPartialAt: Date?
+    private static let speakerStillTalkingWithin: TimeInterval = 0.6
+    /// Disarms an Ask AI tap nobody followed with a question — see
+    /// `armAskPersonalAI()`.
+    private var askPersonalAIArmTimeoutTask: Task<Void, Never>?
+    private let askPersonalAIArmTimeout: Duration
+    /// **Question fragments (Personal AI session).** The recognizer ends an
+    /// utterance after ~1.3 s of silence (`GlassesSpeechTranscriber`), so a
+    /// question asked with a pause ("Скажи мені… яке моє хобі") arrives as
+    /// several finals. They are collected here and sent to Personal AI as
+    /// ONE question once no new speech starts within
+    /// `askPersonalAIQuestionContinuationWindow`.
+    private var askPersonalAIQuestionFragments: [String] = []
+    private var askPersonalAIQuestionStartedAt: Date?
+    private var askPersonalAIQuestionSequence: Int?
+    private var askPersonalAIContinuationTask: Task<Void, Never>?
+    private let askPersonalAIQuestionContinuationWindow: Duration
+    /// The newest Ask AI turn whose answer reached G2. An answer takes
+    /// seconds (remote tier), and any speech in the meantime — the other
+    /// person, background noise — claims `highestDisplayedTurnSequence`
+    /// with its partials; gating the answer on that counter discarded it
+    /// as stale. The user explicitly asked, so the answer is shown anyway
+    /// — unless a NEWER Ask AI answer is already on screen.
+    private var highestDisplayedAskAISequence = 0
+    /// The newest Ask AI question of this session (its turn sequence). Only
+    /// that question's outcome — answer or "no answer" note — may reach G2:
+    /// a slower answer to an EARLIER question never replaces or precedes the
+    /// newest question's own outcome.
+    private var latestAskPersonalAISequence = 0
+
+    /// What the running session is for. A G2 tap with no session running
+    /// starts a `.personalAI` session: one question, answered from Personal
+    /// AI memory, then the microphone turns off. `start()` (the phone's
+    /// "Start Live Translation") is Live Translation, unchanged — a tap
+    /// inside it asks Personal AI one question without leaving it.
+    enum SessionPurpose: String, Sendable {
+        case liveTranslation
+        case personalAI
+    }
+    private(set) var sessionPurpose: SessionPurpose = .liveTranslation
+
+    /// **Continuous Personal AI session.** After a question is sent to the
+    /// pipeline the session re-arms itself for the next one — no tap per
+    /// question. It ends after `personalAISessionIdleTimeout` with no new
+    /// question, counted from the last shown outcome (never while an
+    /// answer is still being generated), or from the phone / disconnect.
+    private let personalAISessionIdleTimeout: Duration
+    /// **Automatic Personal AI (production).** When `true`, the engine
+    /// starts a Personal AI session by itself whenever G2 is connected and
+    /// Live Translation is not running — no tap, ever. It listens until G2
+    /// disconnects or Live Translation is started from the phone (and comes
+    /// back when Live Translation stops). Only speech addressed to Personal
+    /// AI (`isAddressedToPersonalAI`) reaches the pipeline; anything else
+    /// is ignored silently. `false` (tests, previews): the tap-started
+    /// session, unchanged.
+    private let autoStartPersonalAI: Bool
+    /// Whether the running Personal AI session is the automatic one.
+    private(set) var isAutomaticPersonalAISession = false
+    /// The automatic loop's invariant: a Personal AI session is listening
+    /// AND armed for its next question — no gesture is needed for it to be
+    /// sent and answered. Re-established after every question by
+    /// `armNextPersonalAIQuestion()`.
+    var isPersonalAIReadyForNextQuestion: Bool {
+        state == .listening && isEnabledIntent && sessionPurpose == .personalAI && askPersonalAIArmed
+    }
+    /// Recovery of the automatic Personal AI session after it ENDS FATALLY
+    /// (STT stream failure, start failure) while G2 stays connected —
+    /// without it nothing restarts listening until the next G2 connect, and
+    /// the only way back was a G2 tap or the phone's Live Translation
+    /// button. Backs off over the first `personalAIRecoveryMaxAttempts`
+    /// attempts, then keeps retrying at the slow
+    /// `personalAIRecoveryPersistentFactor` pace for as long as G2 stays
+    /// connected — it is never "left alone" until a tap (2026-12-09: that
+    /// give-up was a hidden gesture dependency of the automatic loop). A
+    /// session that ran healthily for `personalAIRecoveryHealthySpan`
+    /// resets the count. Never after a disconnect (the connection observer
+    /// restarts on reconnect), a user stop or a switch to Live Translation.
+    private let personalAIRecoveryDelay: Duration
+    private static let personalAIRecoveryMaxAttempts = 3
+    private static let personalAIRecoveryPersistentFactor = 10
+    private static let personalAIRecoveryHealthySpan: TimeInterval = 30
+    private var personalAIRecoveryAttempts = 0
+    private var personalAIRecoveryTask: Task<Void, Never>?
+    private var personalAISessionStartedAt: Date?
+    /// Audio watchdog for Personal AI sessions (diagnostic only — never
+    /// touches the microphone): G2's mic lives inside the firmware's EvenHub
+    /// page, which the firmware can tear down at any time; nothing in the
+    /// app sees that except PCM stopping. See `G2_PA_AUDIO_STALLED`.
+    private var personalAIAudioWatchdogTask: Task<Void, Never>?
+    private var personalAIAudioStalledSince: Date?
+    private static let personalAIAudioStallThreshold: TimeInterval = 3
+    /// Personal AI answers still being generated in this session — the
+    /// idle timeout never ends the session under them.
+    private var personalAIAnswersInFlight = 0
+    /// When the last Personal AI outcome (answer or note) reached G2 — the
+    /// idle countdown runs from here.
+    private var lastPersonalAIOutcomeAt: Date?
+
+    /// The language the wearer asks Personal AI in — see
+    /// `PersonalAILanguage`. Persisted; survives relaunch.
+    private(set) var personalAILanguage: PersonalAILanguage
     private let defaults: UserDefaults
 
     private let glassesTransport: GlassesTransport
@@ -351,6 +501,17 @@ final class AIConversationEngine {
     /// is defaulted — every existing construction call site keeps
     /// compiling unchanged.
     private let replyGenerator: SuggestedReplyGenerating
+    /// **JARVIS shared pipeline.** When present, a G2 Personal AI question
+    /// (`turn.isAskPersonalAIQuery`) is answered ONLY through this — the
+    /// same `JarvisTurnPipeline` AI Chat uses — and never reaches
+    /// `replyGenerator` / `remoteReplyGenerator`. `nil` (tests, previews):
+    /// the question gets G2's "no answer" notice — no other generator
+    /// answers it.
+    private let personalAIAnswerer: (any PersonalAIQuestionAnswering)?
+    /// Incremented every time a session begins — lets a Personal AI answer
+    /// that arrives after its session ended (or after a newer session
+    /// started) be recognised as late and not shown.
+    private var sessionGeneration = 0
     /// "Glasses Chat" — persists each finalized, translated turn as a real,
     /// local-first message via `GlassesChatProvider.appendTurn(originalText:translation:)`
     /// (see that type's own doc comment: SwiftData-backed, no network call,
@@ -366,8 +527,8 @@ final class AIConversationEngine {
     private var consumeTask: Task<Void, Never>?
     private var connectionObserverTask: Task<Void, Never>?
     /// Subscribes to `glassesTransport.navigationEvents()` — drives
-    /// `followLive`. Started in `start()`, cancelled in `stop()`: G2
-    /// navigation is only meaningful while a session is actually live.
+    /// `followLive` and the Personal AI tap. Lives as long as the engine;
+    /// paging events are ignored while no session runs.
     private var navigationObserverTask: Task<Void, Never>?
     /// One entry per in-flight per-turn pipeline task (translation →
     /// display) AND per-turn reply-generation task — tracked only so
@@ -545,6 +706,45 @@ final class AIConversationEngine {
     private var audioExpectedIntervalMs: Double?
 
     private static let ukrainianLanguageCode = "uk"
+    /// Sentinel `detectedLanguage` for an Ask Personal AI turn — see
+    /// `prepareAndDispatch(final:)`'s Ask AI branch. Deliberately not a
+    /// real BCP-47 code (so it can never collide with one, and trivially
+    /// never equals `ukrainianLanguageCode`): an Ask AI question's
+    /// language is irrelevant to Conversation-mode's Auto-lock/translation
+    /// machinery, which this bypasses entirely rather than perturbs — the
+    /// eventual ANSWER's language is resolved independently, from the
+    /// question text itself, exactly like the existing profile
+    /// direct-answer path already does.
+    private static let askPersonalAILanguageCode = "askPersonalAI"
+    /// Lightweight, non-destructive G2 feedback shown the instant a
+    /// single-tap arms Ask Personal AI — see `armAskPersonalAI()`.
+    private static let askPersonalAIArmedFeedback = "Personal AI…"
+    /// Shown when G2 connects with no session running, so EvenAI's page
+    /// (and with it the tap-capturing container) is on the glasses and the
+    /// first tap reaches the app.
+    static let personalAIIdlePrompt = "Personal AI — tap to ask"
+    /// Shown when the automatic Personal AI session starts listening.
+    static let personalAIListeningPrompt = "Personal AI — listening"
+    /// Shown when an Ask Personal AI question got no answer at all (reply
+    /// timeout, provider failure, memory off) — never a generic reply in
+    /// its place, and never "Personal AI…" left up with nothing after it.
+    static let askPersonalAINoAnswerFeedback = "Personal AI: no answer right now — tap to try again"
+    /// Shown when a tap armed Personal AI but no question was heard before
+    /// the arm expired — the screen never stays on "Personal AI…" with
+    /// nothing after it.
+    static let askPersonalAINoQuestionFeedback = "Personal AI: no question heard — tap to ask again"
+    /// Shown instead of sending a fragment (a single word, or speech still
+    /// going when the wait ran out) to Personal AI — an answer to a
+    /// fragment is an answer to a different question.
+    static let askPersonalAIIncompleteQuestionFeedback = "Personal AI: didn't catch the whole question — tap to ask again"
+    /// Continuous Personal AI session: the same notes, but the session is
+    /// still listening — "tap" would be wrong (a tap there does nothing).
+    static let personalAISessionIncompleteQuestionFeedback = "Personal AI: didn't catch the whole question — please ask again"
+    static let personalAISessionNoAnswerFeedback = "Personal AI: no answer right now — please ask again"
+    private static let personalAILanguageDefaultsKey = "com.evenai.personalAI.questionLanguage"
+    /// An Ask AI question is the wearer speaking, so it is recognized in
+    /// the wearer's chosen `personalAILanguage`, not the conversation's.
+    var askPersonalAILocale: Locale { Locale(identifier: personalAILanguage.localeIdentifier) }
     /// The primary supported source languages — everything requirement #1
     /// / #3 is scoped to. Auto mode only ever *locks* onto one of these
     /// (never onto some other confidently-detected language — a stray
@@ -578,6 +778,13 @@ final class AIConversationEngine {
     /// process's lifetime, and this repo's own convention (see
     /// `translationTimeout`) is to bound every awaited external call.
     private let repliesTimeout: Duration
+    /// How long G2 waits for a Personal AI answer before saying "no
+    /// answer". Must outlast the shared pipeline's own worst case: its
+    /// remote tier alone may take up to 20 s (`RemotePersonalAIModelProvider`),
+    /// after the on-device tier and context building. With the old 15 s
+    /// (`repliesTimeout`) an answer arriving at 15–20 s was generated and
+    /// saved to history but never shown on G2.
+    private let askPersonalAIAnswerTimeout: Duration
     /// **Phase 3 (DEBUG physical-test path).** An optional *second*,
     /// asynchronous `SuggestedReplyGenerating` — same provider-agnostic
     /// protocol as `replyGenerator` — intended for a slower, more capable
@@ -640,8 +847,21 @@ final class AIConversationEngine {
         repliesTimeout: Duration = .seconds(15),
         remoteReplyGenerator: SuggestedReplyGenerating? = nil,
         remoteRepliesTimeout: Duration = .seconds(8),
-        replyPresentationGrace: Duration = .milliseconds(1200)
+        replyPresentationGrace: Duration = .milliseconds(1200),
+        askPersonalAIArmTimeout: Duration = .seconds(10),
+        askPersonalAIAnswerTimeout: Duration = .seconds(35),
+        askPersonalAIQuestionContinuationWindow: Duration = .milliseconds(1000),
+        personalAIAnswerer: (any PersonalAIQuestionAnswering)? = nil,
+        personalAISessionIdleTimeout: Duration = .seconds(30),
+        autoStartPersonalAI: Bool = false,
+        personalAIRecoveryDelay: Duration = .seconds(1)
     ) {
+        self.autoStartPersonalAI = autoStartPersonalAI
+        self.personalAIRecoveryDelay = personalAIRecoveryDelay
+        self.askPersonalAIArmTimeout = askPersonalAIArmTimeout
+        self.personalAISessionIdleTimeout = personalAISessionIdleTimeout
+        self.askPersonalAIQuestionContinuationWindow = askPersonalAIQuestionContinuationWindow
+        self.askPersonalAIAnswerTimeout = askPersonalAIAnswerTimeout
         self.glassesTransport = glassesTransport
         self.transcriber = transcriber
         self.translator = translator
@@ -655,6 +875,7 @@ final class AIConversationEngine {
         self.remoteReplyGenerator = remoteReplyGenerator
         self.remoteRepliesTimeout = remoteRepliesTimeout
         self.replyPresentationGrace = replyPresentationGrace
+        self.personalAIAnswerer = personalAIAnswerer
         if let saved = defaults.string(forKey: Self.sourceLanguageModeDefaultsKey),
            let savedMode = SourceLanguageMode(rawValue: saved) {
             self.sourceLanguageMode = savedMode
@@ -690,7 +911,23 @@ final class AIConversationEngine {
         } else {
             self.transcriptionProviderMode = .auto
         }
+        if let saved = defaults.string(forKey: Self.personalAILanguageDefaultsKey),
+           let language = PersonalAILanguage(rawValue: saved) {
+            self.personalAILanguage = language
+        } else {
+            self.personalAILanguage = .uk
+        }
         observeConnection()
+        // For the engine's whole lifetime, not per session — a G2 tap with
+        // no session running is what starts a Personal AI session.
+        observeNavigation()
+    }
+
+    func setPersonalAILanguage(_ language: PersonalAILanguage) {
+        guard language != personalAILanguage else { return }
+        personalAILanguage = language
+        defaults.set(language.rawValue, forKey: Self.personalAILanguageDefaultsKey)
+        DiagnosticTrace.log("PERSONAL_AI_LANGUAGE_SELECTED", "language=\(language.rawValue)")
     }
 
     /// The one way `conversationProfile` ever changes — persists
@@ -911,8 +1148,38 @@ final class AIConversationEngine {
     /// detect → translate → display loop. Safe to call again while already
     /// `.listening` (no-op).
     func start() async {
+        cancelPersonalAIRecovery(reason: "liveTranslationStarted")
+        if isEnabledIntent, sessionPurpose == .personalAI {
+            // Live Translation from the phone replaces the (automatic)
+            // Personal AI session; it comes back when Live Translation stops.
+            DiagnosticTrace.log("PERSONAL_AI_AUTO", "paused reason=liveTranslationStarted")
+            await terminateSession(reason: "switchToLiveTranslation", fatal: false, source: "start", error: nil)
+        }
+        await beginSession(.liveTranslation)
+    }
+
+    /// Starts the automatic Personal AI session if it should be running:
+    /// enabled, G2 connected, nothing else running.
+    private func startAutomaticPersonalAIIfNeeded(reason: String) async {
+        guard autoStartPersonalAI, !isEnabledIntent, lastKnownGlassesConnectionState == .connected else { return }
+        DiagnosticTrace.log("PERSONAL_AI_AUTO", "start reason=\(reason)")
+        // A fresh G2 connection starts a fresh failure-recovery budget.
+        if reason == "glassesConnected" { personalAIRecoveryAttempts = 0 }
+        await beginSession(.personalAI, automatic: true)
+    }
+
+    /// One Personal AI question from a G2 tap — see `SessionPurpose`.
+    private func startPersonalAISession() async {
+        await beginSession(.personalAI, automatic: autoStartPersonalAI)
+    }
+
+    private func beginSession(_ purpose: SessionPurpose, automatic: Bool = false) async {
         guard state != .listening else { return }
-        DiagnosticTrace.log("LIVE_START_REQUESTED", "audioSource=\(audioSource.rawValue) conversationProfile=\(conversationProfile.rawValue)")
+        isAutomaticPersonalAISession = purpose == .personalAI && automatic
+        personalAISessionStartedAt = isAutomaticPersonalAISession ? Date() : nil
+        DiagnosticTrace.log("LIVE_START_REQUESTED", "purpose=\(purpose.rawValue) audioSource=\(audioSource.rawValue) conversationProfile=\(conversationProfile.rawValue)")
+        sessionGeneration += 1
+        sessionPurpose = purpose
         isEnabledIntent = true
         lastRecognizedPhrase = nil
         // A stale "Cloud unavailable, using on-device" notice from a
@@ -927,8 +1194,16 @@ final class AIConversationEngine {
         // session begins" — a lock from a previous session (possibly a
         // different speaker/language entirely) must never carry over.
         autoLockedLanguage = nil
+        // Same reasoning for a stale Ask Personal AI arm — a tap from a
+        // session that already ended must never make this fresh session's
+        // first unrelated utterance become an unexpected Personal AI query.
+        disarmAskPersonalAI(reason: "sessionStart")
         turnSequenceCounter = 0
         highestDisplayedTurnSequence = 0
+        highestDisplayedAskAISequence = 0
+        latestAskPersonalAISequence = 0
+        personalAIAnswersInFlight = 0
+        lastPersonalAIOutcomeAt = nil
         replyPresentationByTurn.removeAll()
         currentTurnDisplayState = .none
         displayMode = .followLive
@@ -940,7 +1215,6 @@ final class AIConversationEngine {
         hasLoggedFirstPartialThisSession = false
         hasLoggedFirstTranslationThisSession = false
         resetUtteranceState()
-        observeNavigation()
 
         // `ready` mirrors `connected` here — this protocol exposes
         // connection state as a stream of `GlassesTransportState`, with
@@ -982,6 +1256,15 @@ final class AIConversationEngine {
             consumeTask = Task { [weak self] in
                 await self?.consume(updates)
             }
+            if purpose == .personalAI {
+                startPersonalAIAudioWatchdog()
+                Self.paLog("G2_PA_SESSION", "started automatic=\(automatic) \(personalAIListeningSnapshot)")
+                if automatic {
+                    await armAskPersonalAI(trigger: "autoStart", feedback: Self.personalAIListeningPrompt)
+                } else {
+                    await armAskPersonalAI(trigger: "singleTap")
+                }
+            }
         } catch {
             // TEMPORARY — Milestone 8b physical-device diagnosis. Remove
             // once root-caused. See DiagnosticTrace.swift.
@@ -1002,7 +1285,12 @@ final class AIConversationEngine {
     /// through exactly once.
     func stop() async {
         DiagnosticTrace.log("SESSION_STOP_REQUESTED", "source=explicit")
+        cancelPersonalAIRecovery(reason: "userStopped")
+        let wasLiveTranslation = isEnabledIntent && sessionPurpose == .liveTranslation
         await terminateSession(reason: "userRequested", fatal: false, source: "explicitStop", error: nil)
+        if wasLiveTranslation {
+            await startAutomaticPersonalAIIfNeeded(reason: "liveTranslationStopped")
+        }
     }
 
     /// The ONE teardown path every way a Live Translation session can
@@ -1028,6 +1316,7 @@ final class AIConversationEngine {
     /// genuinely fatal audio/STT/session-level failure reaches here.
     private func terminateSession(reason: String, fatal: Bool, source: String, error: Error?) async {
         let wasListening = state == .listening
+        let wasAutomaticPersonalAI = isEnabledIntent && sessionPurpose == .personalAI && isAutomaticPersonalAISession
         let reconnects = await transcriber.reconnectCount
         DiagnosticTrace.log(
             "LIVE_SESSION_TERMINATED",
@@ -1044,12 +1333,16 @@ final class AIConversationEngine {
                 + "sttReconnectCount=\(reconnects)"
         )
         await logSessionMetrics()
+        if sessionPurpose == .personalAI, isEnabledIntent {
+            Self.paLog("G2_PA_SESSION", "ended reason=\(reason) fatal=\(fatal) source=\(source) \(personalAIListeningSnapshot)")
+        }
+        personalAIAudioWatchdogTask?.cancel()
+        personalAIAudioWatchdogTask = nil
+        personalAIAudioStalledSince = nil
         isEnabledIntent = false
         DiagnosticTrace.log("SESSION_CANCEL_REQUESTED", "reason=\(reason)")
         consumeTask?.cancel()
         consumeTask = nil
-        navigationObserverTask?.cancel()
-        navigationObserverTask = nil
         // Cancel every still-running per-turn pipeline/reply task — a
         // completion after this point must never call `displayPages`
         // again (the transport itself would likely reject it once
@@ -1060,6 +1353,11 @@ final class AIConversationEngine {
         // A held local reply for a session that is ending must never be
         // displayed by a grace task that hasn't been cancelled yet.
         replyPresentationByTurn.removeAll()
+        // Lifecycle boundary (stop / G2 disconnect / fatal STT failure —
+        // every path funnels through here, see this function's own doc
+        // comment): an armed-but-never-consumed tap must not survive into
+        // whatever happens next.
+        disarmAskPersonalAI(reason: reason)
         resetUtteranceState()
         await transcriber.stopTranscribing()
         try? await glassesTransport.setMicrophoneEnabled(false)
@@ -1069,6 +1367,47 @@ final class AIConversationEngine {
         if state == .listening {
             state = .idle
         }
+        if fatal, wasAutomaticPersonalAI, source != "connectionObserver" {
+            schedulePersonalAIRecovery(afterFailure: reason)
+        }
+    }
+
+    /// See `personalAIRecoveryDelay`. Runs from its own task: the caller is
+    /// usually the consume task that teardown just cancelled.
+    private func schedulePersonalAIRecovery(afterFailure reason: String) {
+        if let startedAt = personalAISessionStartedAt,
+           Date().timeIntervalSince(startedAt) >= Self.personalAIRecoveryHealthySpan {
+            personalAIRecoveryAttempts = 0
+        }
+        personalAIRecoveryAttempts += 1
+        let attempt = personalAIRecoveryAttempts
+        // Backoff (1×, 2×, 3×), then a slow steady retry — never a give-up:
+        // the automatic session must not wait for a G2 tap to listen again.
+        let persistent = attempt > Self.personalAIRecoveryMaxAttempts
+        let delay = personalAIRecoveryDelay * (persistent ? Self.personalAIRecoveryPersistentFactor : attempt)
+        Self.paLog("G2_PA_RECOVERY", "scheduled attempt=\(attempt) backoffSteps=\(Self.personalAIRecoveryMaxAttempts) persistent=\(persistent) afterReason=\(reason) delayMs=\(delay.components.seconds * 1000 + delay.components.attoseconds / 1_000_000_000_000_000)")
+        personalAIRecoveryTask?.cancel()
+        personalAIRecoveryTask = Task { [weak self] in
+            try? await Task.sleep(for: delay)
+            guard let self, !Task.isCancelled else { return }
+            self.personalAIRecoveryTask = nil
+            guard !self.isEnabledIntent, self.lastKnownGlassesConnectionState == .connected else {
+                Self.paLog("G2_PA_RECOVERY", "skipped attempt=\(attempt) enabled=\(self.isEnabledIntent) connected=\(self.lastKnownGlassesConnectionState == .connected)")
+                return
+            }
+            Self.paLog("G2_PA_RECOVERY", "starting attempt=\(attempt)")
+            await self.startAutomaticPersonalAIIfNeeded(reason: "recoverAfterFailure")
+        }
+    }
+
+    /// A deliberate user action (Live Translation start, stop) — the
+    /// failure streak is over either way.
+    private func cancelPersonalAIRecovery(reason: String) {
+        personalAIRecoveryAttempts = 0
+        guard let task = personalAIRecoveryTask else { return }
+        task.cancel()
+        personalAIRecoveryTask = nil
+        Self.paLog("G2_PA_RECOVERY", "cancelled reason=\(reason)")
     }
 
     /// One concise, diagnostic-only summary line at the end of a session
@@ -1159,6 +1498,10 @@ final class AIConversationEngine {
             DiagnosticTrace.log("AI_CONVERSATION_AUDIO_FIRST_BYTE", "value=\(now.timeIntervalSince1970)")
         }
         defer { lastAudioChunkAt = now }
+        if let stalledSince = personalAIAudioStalledSince {
+            personalAIAudioStalledSince = nil
+            Self.paLog("G2_PA_AUDIO_RESUMED", "afterMs=\(Int(now.timeIntervalSince(stalledSince) * 1000)) session=\(sessionGeneration)")
+        }
         guard let last = lastAudioChunkAt else { return }
         let gapMs = now.timeIntervalSince(last) * 1000
         guard let expected = audioExpectedIntervalMs else {
@@ -1212,7 +1555,20 @@ final class AIConversationEngine {
                 // attempt, never a stale snapshot left over from before
                 // this subscription's very first update, or from a prior
                 // session's last-known state.
+                let wasConnected = self.lastKnownGlassesConnectionState == .connected
                 self.lastKnownGlassesConnectionState = connectionState
+                if connectionState == .connected, !wasConnected, !self.isEnabledIntent, self.autoStartPersonalAI {
+                    await self.startAutomaticPersonalAIIfNeeded(reason: "glassesConnected")
+                } else if connectionState == .connected, !wasConnected, !self.isEnabledIntent {
+                    // Puts EvenAI's page on G2 so the first tap reaches the
+                    // app — see `personalAIIdlePrompt`.
+                    do {
+                        try await self.glassesTransport.sendText(Self.personalAIIdlePrompt)
+                        DiagnosticTrace.log("PERSONAL_AI_IDLE_PROMPT", "shown=yes")
+                    } catch {
+                        DiagnosticTrace.log("PERSONAL_AI_IDLE_PROMPT", "shown=no error=\(error)")
+                    }
+                }
                 guard self.isEnabledIntent else { continue }
                 switch connectionState {
                 case .disconnected, .failed(_):
@@ -1224,13 +1580,10 @@ final class AIConversationEngine {
         }
     }
 
-    /// Conversation Mode: tracks G2 touchpad navigation to drive
-    /// `followLive` — see `GlassesNavigationEvent`/`followLive`'s own doc
-    /// comments. Started fresh in `start()` (matching `observeConnection()`'s
-    /// own per-session-start pattern would be redundant re-subscribing on
-    /// every `start()` call across the object's lifetime, but that's
-    /// harmless — `navigationEvents()` is a plain broadcast stream, not a
-    /// single-shot resource), cancelled in `stop()`.
+    /// Tracks G2 touchpad navigation — `followLive` paging and return-to-
+    /// live while a session runs, and the single tap at any time (see
+    /// `handlePersonalAITap()`). Subscribed once, in `init`, like
+    /// `observeConnection()`.
     private func observeNavigation() {
         navigationObserverTask = Task { [weak self] in
             guard let self else { return }
@@ -1244,9 +1597,472 @@ final class AIConversationEngine {
     private func handleNavigation(_ event: GlassesNavigationEvent) async {
         switch event {
         case .pageChanged(let index):
+            guard isEnabledIntent else { return }
             await applyPageIndexNavigation(index)
         case .returnToLiveRequested:
+            guard isEnabledIntent else { return }
             await returnToLive(reason: "returnToLiveRequested")
+        case .askPersonalAIRequested:
+            await handlePersonalAITap()
+        }
+    }
+
+    /// The G2 single tap (delivered since the vendored SDK patch — see
+    /// Vendor/MentraBluetoothSDK/EVENAI_PATCH.md). No session: starts a
+    /// Personal AI session. Live Translation: asks one Personal AI
+    /// question inside it. A Personal AI session already running (or
+    /// starting) is never started twice — further taps are ignored until
+    /// its answer is shown.
+    private func handlePersonalAITap() async {
+        if isEnabledIntent {
+            guard sessionPurpose == .liveTranslation else {
+                // The tap does nothing here — if the wearer tapped because the
+                // next question got no answer, this line says why it didn't.
+                Self.paLog("G2_PA_TAP_IGNORED", "reason=personalAISessionActive \(personalAIListeningSnapshot)")
+                return
+            }
+            await armAskPersonalAI(trigger: "singleTap")
+            return
+        }
+        Self.paLog("G2_PA_TAP_STARTS_SESSION", "reason=noSessionRunning \(personalAIListeningSnapshot)")
+        await startPersonalAISession()
+    }
+
+    /// Ends a Personal AI session once its one question is answered (or
+    /// never asked). Always from its own task: the caller is a turn or
+    /// timeout task that teardown cancels.
+    private func endPersonalAISessionSoon(reason: String) {
+        Task { [weak self] in
+            guard let self, self.isEnabledIntent, self.sessionPurpose == .personalAI else { return }
+            await self.terminateSession(reason: reason, fatal: false, source: "personalAI", error: nil)
+        }
+    }
+
+    /// Single-tap "Ask Personal AI" — arms exactly one turn. Only takes
+    /// effect while a live session is actually running (`state ==
+    /// .listening`): a tap delivered outside that window (e.g. a stray
+    /// event during teardown) has no active utterance stream to attach
+    /// to, so arming it would just leave a stale, never-consumed flag for
+    /// `start()`'s own reset to clean up later — simpler to not arm it at
+    /// all. Gives lightweight, non-destructive feedback ("Ask AI…") on
+    /// G2's current display — `sendText(_:)` replaces the visible page
+    /// exactly as any other display update already does; it does not
+    /// touch `agentContextStore`/Glasses Chat history at all, so the next
+    /// turn's normal display (Ask AI answer or ordinary translation)
+    /// simply replaces it, same as always.
+    ///
+    /// The question is the WEARER speaking, in their own language — which
+    /// the conversation's recognizer (the other person's EN/DE/PL) can't
+    /// transcribe: a Ukrainian question came back as unrelated English
+    /// words ("Hello"). So arming switches the on-device recognizer to
+    /// `askPersonalAILocale` until the question's final arrives (or the arm
+    /// ends), and the switch restarts recognition, so speech that was
+    /// already in progress before the tap can't become the question. When
+    /// the recognizer can't switch (cloud STT, locale unavailable), that
+    /// in-progress utterance is remembered and its final is routed as
+    /// ordinary conversation instead.
+    ///
+    /// A repeated tap while armed keeps the existing arm — re-arming would
+    /// cut off a question already being spoken. An arm nobody follows
+    /// with speech expires after `askPersonalAIArmTimeout`, so a later,
+    /// unrelated utterance never becomes a Personal AI question and the
+    /// conversation recognizer isn't left in the question locale.
+    private func armAskPersonalAI(trigger: String, feedback: String = askPersonalAIArmedFeedback) async {
+        guard state == .listening else {
+            DiagnosticTrace.log("G2_ASK_AI_ARMED", "ignored reason=sessionNotListening")
+            return
+        }
+        guard !askPersonalAIArmed else {
+            DiagnosticTrace.log("G2_ASK_AI_ARMED", "ignored reason=alreadyArmed askID=\(askPersonalAIArmID?.uuidString ?? "none")")
+            return
+        }
+        let armID = UUID()
+        askPersonalAIArmed = true
+        askPersonalAIArmID = armID
+        let switched = (transcriber as? TranscriptionProviderRouter)?.setQuestionLocale(askPersonalAILocale) ?? false
+        let speechInProgress = utteranceID != nil
+        if switched {
+            // Recognition restarted — the pre-tap speech will never
+            // finalize, so its partial state must not absorb the question.
+            // But its speaker may still be talking: the remainder will
+            // arrive as a new utterance right away — see
+            // `askPersonalAIPreTapTailDeadline`.
+            if speechInProgress {
+                let stillTalking = lastPartialAt.map { Date().timeIntervalSince($0) < Self.speakerStillTalkingWithin } ?? false
+                resetUtteranceState()
+                if stillTalking {
+                    askPersonalAIPreTapTailDeadline = Date().addingTimeInterval(Self.askPersonalAIPreTapTailGrace)
+                }
+            }
+            askPersonalAIPreTapUtteranceID = nil
+        } else {
+            askPersonalAIPreTapUtteranceID = utteranceID
+        }
+        DiagnosticTrace.log("G2_ASK_AI_ARMED", "askID=\(armID) reason=\(trigger) sttLocaleSwitched=\(switched ? "yes" : "no") preTapSpeech=\(speechInProgress ? (switched ? "discarded" : "excluded") : "none")")
+        scheduleAskPersonalAIArmTimeout(armID: armID)
+        do {
+            try await glassesTransport.sendText(feedback)
+        } catch {
+            // Purely cosmetic feedback — a failed display update here must
+            // never affect whether the armed state itself takes effect.
+            DiagnosticTrace.log("G2_ASK_AI_ARMED", "feedbackDisplayFailed error=\(error)")
+        }
+    }
+
+    /// The one place `askPersonalAIArmed` is ever cleared without being
+    /// consumed by a finalized utterance — lifecycle boundaries only
+    /// (`start()`, `terminateSession(...)`). Consumption itself (the
+    /// success path) is logged separately, at the exact point it happens,
+    /// in `prepareAndDispatch(final:)`. A no-op (no log) when nothing was
+    /// actually armed, so `start()`/`terminateSession(...)` don't spam a
+    /// disarm line on every single session that never used Ask AI at all.
+    private func disarmAskPersonalAI(reason: String) {
+        guard askPersonalAIArmed else { return }
+        DiagnosticTrace.log("G2_ASK_AI_DISARMED", "askID=\(askPersonalAIArmID?.uuidString ?? "none") reason=\(reason)")
+        endAskPersonalAIArm()
+    }
+
+    /// Clears every piece of arm state and returns the recognizer to the
+    /// conversation locale — shared by consumption and every disarm.
+    private func endAskPersonalAIArm(restoreConversationLocale: Bool = true) {
+        askPersonalAIArmed = false
+        askPersonalAIArmID = nil
+        askPersonalAIPreTapUtteranceID = nil
+        askPersonalAIPreTapTailDeadline = nil
+        askPersonalAIPossibleTailUtteranceID = nil
+        askPersonalAIQuestionLeadsWithPossibleTail = false
+        askPersonalAIArmTimeoutTask?.cancel()
+        askPersonalAIArmTimeoutTask = nil
+        askPersonalAIQuestionFragments = []
+        askPersonalAIQuestionStartedAt = nil
+        askPersonalAIQuestionSequence = nil
+        askPersonalAIContinuationTask?.cancel()
+        askPersonalAIContinuationTask = nil
+        // A continuous Personal AI session re-arms right away in the same
+        // locale: restoring the conversation locale in between would
+        // restart recognition twice per question for nothing.
+        if restoreConversationLocale {
+            (transcriber as? TranscriptionProviderRouter)?.setQuestionLocale(nil)
+        }
+    }
+
+    /// One accepted final of the wearer's question. The arm (and the
+    /// question-locale recognizer) stays up while fragments are collected —
+    /// in a Personal AI session and inside Live Translation alike: a
+    /// question cut by a pause otherwise reached Personal AI as a fragment
+    /// and got an answer to a different question. A fragment ending in "?"
+    /// is a complete question and is sent at once.
+    private func collectAskPersonalAIQuestionFragment(_ text: String, turnStartTime: Date, reusedSequence: Int?, possibleTail: Bool = false) {
+        if askPersonalAIQuestionFragments.isEmpty {
+            askPersonalAIQuestionLeadsWithPossibleTail = possibleTail
+            askPersonalAIQuestionStartedAt = turnStartTime
+            // The question has begun: the continuation window owns the arm
+            // from here, the "no question" timeout no longer applies.
+            askPersonalAIArmTimeoutTask?.cancel()
+            askPersonalAIArmTimeoutTask = nil
+        }
+        askPersonalAIQuestionFragments.append(text)
+        if let reusedSequence { askPersonalAIQuestionSequence = reusedSequence }
+        askPersonalAIContinuationTask?.cancel()
+        askPersonalAIContinuationTask = nil
+        DiagnosticTrace.log("G2_ASK_AI_QUESTION_FRAGMENT", "askID=\(askPersonalAIArmID?.uuidString ?? "none") index=\(askPersonalAIQuestionFragments.count) textLen=\(text.count) possibleTail=\(possibleTail ? "yes" : "no")")
+
+        let loneTail = askPersonalAIQuestionLeadsWithPossibleTail && askPersonalAIQuestionFragments.count == 1
+        guard !text.hasSuffix("?") || loneTail else {
+            finishAskPersonalAIQuestion(reason: "questionMark")
+            return
+        }
+        let armID = askPersonalAIArmID
+        // A lone possible tail waits longer for the question that may follow it.
+        let window = loneTail ? askPersonalAIQuestionContinuationWindow * Self.askPersonalAIPossibleTailWindowFactor : askPersonalAIQuestionContinuationWindow
+        // The rest of a question after a pause is a few words; speech that
+        // runs on longer is someone else (Live Translation) — the question
+        // already collected is then sent instead of waiting out the arm.
+        let speechCap = min(askPersonalAIArmTimeout, Self.askPersonalAIContinuationSpeechCap)
+        askPersonalAIContinuationTask = Task { [weak self] in
+            try? await Task.sleep(for: window)
+            guard !Task.isCancelled, let self, self.askPersonalAIArmID == armID else { return }
+            // Speech resumed: its final continues the question (and
+            // reschedules this window). Bounded, so a final that never
+            // comes cannot hold the question forever.
+            let deadline = ContinuousClock.now.advanced(by: speechCap)
+            while self.utteranceID != nil, ContinuousClock.now < deadline {
+                try? await Task.sleep(for: .milliseconds(100))
+                guard !Task.isCancelled, self.askPersonalAIArmID == armID else { return }
+            }
+            self.finishAskPersonalAIQuestion(reason: self.utteranceID == nil ? "pauseEnded" : "continuationCapped")
+        }
+    }
+
+    /// Sends the collected fragments to Personal AI as one question.
+    private func finishAskPersonalAIQuestion(reason: String) {
+        guard !askPersonalAIQuestionFragments.isEmpty else { return }
+        if askPersonalAIQuestionLeadsWithPossibleTail, askPersonalAIQuestionFragments.count > 1 {
+            // Speech followed the possible tail: that was the other person's
+            // remainder, the question is what came after it.
+            askPersonalAIQuestionFragments.removeFirst()
+            askPersonalAIQuestionLeadsWithPossibleTail = false
+            DiagnosticTrace.log("G2_ASK_AI_UTTERANCE_SKIPPED", "askID=\(askPersonalAIArmID?.uuidString ?? "none") transcript=final reason=preTapTailFollowedByQuestion")
+        }
+        let automatic = isAutomaticPersonalAISession && sessionPurpose == .personalAI
+        if automatic {
+            // Automatic session = a conversation partner (user decision
+            // 2026-12-09: "everything from two words"). Every utterance of
+            // two or more words goes to Personal AI — "Hello how are you"
+            // included. When the collected fragments end in an explicit
+            // question/request (`isAddressedToPersonalAI`), background speech
+            // just before it is still dropped (longest addressed tail).
+            let fragments = askPersonalAIQuestionFragments
+            let joined = fragments.joined(separator: " ")
+            let first: Int
+            if let addressedTail = fragments.indices.first(where: { Self.isAddressedToPersonalAI(fragments[$0...].joined(separator: " ")) }) {
+                first = addressedTail
+                Self.paLog("G2_PA_GATE", "decision=accepted reason=addressed fragments=\(fragments.count) textLen=\(joined.count) session=\(sessionGeneration)")
+            } else if Self.passesAutomaticPersonalAIGate(joined) {
+                first = 0
+                Self.paLog("G2_PA_GATE", "decision=accepted reason=twoOrMoreWords fragments=\(fragments.count) textLen=\(joined.count) session=\(sessionGeneration)")
+            } else {
+                DiagnosticTrace.log("G2_PERSONAL_AI_IGNORED", "reason=fewerThanTwoWords fragments=\(fragments.count) textHash=\(DiagnosticTrace.safeHash(joined)) text=\"\(joined.prefix(120))\"")
+                Self.paLog("G2_PA_GATE", "decision=ignored reason=fewerThanTwoWords fragments=\(fragments.count) textLen=\(joined.count) session=\(sessionGeneration)")
+                endAskPersonalAIArm(restoreConversationLocale: false)
+                armNextPersonalAIQuestion()
+                return
+            }
+            if first > 0 {
+                DiagnosticTrace.log("G2_PERSONAL_AI_IGNORED", "reason=leadingBackgroundSpeech droppedFragments=\(first)")
+                askPersonalAIQuestionFragments = Array(fragments[first...])
+            }
+        }
+        let text = askPersonalAIQuestionFragments.joined(separator: " ")
+        let fragmentCount = askPersonalAIQuestionFragments.count
+        let startedAt = askPersonalAIQuestionStartedAt ?? Date()
+        let sequence = askPersonalAIQuestionSequence
+        let askID = askPersonalAIArmID
+        if Self.isIncompleteAskPersonalAIQuestion(text, completedBy: reason) {
+            DiagnosticTrace.log("G2_ASK_AI_DISARMED", "askID=\(askID?.uuidString ?? "none") reason=incompleteQuestion fragments=\(fragmentCount) completedBy=\(reason) textLen=\(text.count)")
+            if automatic {
+                // Nobody asked for an answer: a lone word in the room is not
+                // worth a note over whatever G2 shows.
+                endAskPersonalAIArm(restoreConversationLocale: false)
+                armNextPersonalAIQuestion()
+                return
+            }
+            let continuous = sessionPurpose == .personalAI
+            endAskPersonalAIArm(restoreConversationLocale: !continuous)
+            // Continuous session: the note is shown, then the session
+            // listens for the question again — no tap.
+            showAskPersonalAIIncompleteQuestion(thenListenForNextQuestion: continuous)
+            return
+        }
+        DiagnosticTrace.log("G2_ASK_AI_DISARMED", "askID=\(askID?.uuidString ?? "none") reason=utteranceAccepted fragments=\(fragmentCount) completedBy=\(reason)")
+        let continuous = sessionPurpose == .personalAI
+        endAskPersonalAIArm(restoreConversationLocale: !continuous)
+        lastRecognizedPhrase = text
+        DiagnosticTrace.log("SHORT_UTTERANCE_TRACE", "ASK_AI_LANGUAGE_BYPASSED text=\"\(text)\"")
+        commitTurn(text: text, languageCode: Self.askPersonalAILanguageCode, isAskAITurn: true, askID: askID, turnStartTime: startedAt, reusedSequence: sequence)
+        if continuous {
+            // The next question needs no tap: the session listens for it
+            // at once (speech during generation is not lost), with no G2
+            // feedback — the answer to this question must stay readable.
+            armNextPersonalAIQuestion()
+        }
+    }
+
+    /// Re-arms a continuous Personal AI session for its next question —
+    /// silently (no "Personal AI…" over the answer), without switching the
+    /// recognizer (it is already in the question locale), and with the
+    /// session idle timeout instead of the tap's arm timeout.
+    private func armNextPersonalAIQuestion() {
+        guard state == .listening, isEnabledIntent, sessionPurpose == .personalAI, !askPersonalAIArmed else { return }
+        let armID = UUID()
+        askPersonalAIArmed = true
+        askPersonalAIArmID = armID
+        // No-op when the locale is already the question locale (the normal
+        // case); applies it if a provider fallback had reset it.
+        _ = (transcriber as? TranscriptionProviderRouter)?.setQuestionLocale(askPersonalAILocale)
+        DiagnosticTrace.log("G2_ASK_AI_ARMED", "askID=\(armID) reason=nextQuestion feedback=none")
+        scheduleAskPersonalAIArmTimeout(armID: armID, followUp: true)
+    }
+
+    /// Expires an arm with no question. A question already being spoken
+    /// (an utterance that started after the tap) is waited for, up to
+    /// three timeouts in total, so a long question is never cut off.
+    private func scheduleAskPersonalAIArmTimeout(armID: UUID, followUp: Bool = false) {
+        askPersonalAIArmTimeoutTask?.cancel()
+        askPersonalAIArmTimeoutTask = nil
+        // The automatic session listens for as long as G2 is connected —
+        // no "no question" / idle ending.
+        if isAutomaticPersonalAISession, sessionPurpose == .personalAI { return }
+        if followUp {
+            let armedAt = Date()
+            askPersonalAIArmTimeoutTask = Task { [weak self] in
+                await self?.runPersonalAISessionIdleTimeout(armID: armID, armedAt: armedAt)
+            }
+            return
+        }
+        let timeout = askPersonalAIArmTimeout
+        askPersonalAIArmTimeoutTask = Task { [weak self] in
+            for attempt in 1...3 {
+                try? await Task.sleep(for: timeout)
+                guard !Task.isCancelled, let self, self.askPersonalAIArmID == armID else { return }
+                let questionInProgress = self.utteranceID != nil && self.utteranceID != self.askPersonalAIPreTapUtteranceID
+                if questionInProgress, attempt < 3 { continue }
+                self.disarmAskPersonalAI(reason: questionInProgress ? "questionTooLong" : "timeout")
+                // Previously silent: "Personal AI…" stayed on G2 with nothing
+                // after it, and the wearer could only guess and tap again.
+                self.showAskPersonalAINoQuestion()
+                self.endPersonalAISessionSoon(reason: "personalAINoQuestion")
+                return
+            }
+        }
+    }
+
+    /// Ends a continuous Personal AI session once nothing has happened for
+    /// `personalAISessionIdleTimeout` since the last shown outcome. Never
+    /// while an answer is still being generated, and a question already
+    /// being spoken gets the tap's own bounded wait. Silent: the last
+    /// answer stays on G2 (no "no question heard" over it).
+    private func runPersonalAISessionIdleTimeout(armID: UUID, armedAt: Date) async {
+        let idle = personalAISessionIdleTimeout
+        var speechExtensions = 0
+        while true {
+            let quietSince = max(armedAt, lastPersonalAIOutcomeAt ?? armedAt)
+            let elapsed = Date().timeIntervalSince(quietSince)
+            let remaining = idle - .milliseconds(Int(elapsed * 1000))
+            if remaining > .zero {
+                try? await Task.sleep(for: remaining)
+            } else if personalAIAnswersInFlight > 0 {
+                try? await Task.sleep(for: .milliseconds(100))
+            } else if utteranceID != nil || !askPersonalAIQuestionFragments.isEmpty, speechExtensions < 2 {
+                speechExtensions += 1
+                try? await Task.sleep(for: askPersonalAIArmTimeout)
+            } else {
+                guard !Task.isCancelled, askPersonalAIArmID == armID else { return }
+                disarmAskPersonalAI(reason: "sessionIdle")
+                endPersonalAISessionSoon(reason: "personalAISessionIdle")
+                return
+            }
+            guard !Task.isCancelled, askPersonalAIArmID == armID else { return }
+        }
+    }
+
+    /// **Automatic session gate** — see `passesAutomaticPersonalAIGate`:
+    /// every utterance of two or more words is sent to Personal AI.
+    /// `isAddressedToPersonalAI` (a question word — G2's recognizer adds no
+    /// "?" — a question about oneself, "?", a memory command or a direct
+    /// request) is the stronger signal used to drop background speech just
+    /// before an explicit question.
+    /// Personal AI lifecycle diagnostics: `print` (Xcode console) AND the
+    /// `personalAI` os.Logger (Console.app, app launched from the home
+    /// screen). `message` must carry no personal text — the recognized
+    /// question goes to `DiagnosticTrace` only (`G2_PA_REQUEST`).
+    static func paLog(_ tag: String, _ message: String) {
+        DiagnosticTrace.log(tag, message)
+        AppLogger.personalAI.notice("\(tag, privacy: .public) \(message, privacy: .public)")
+    }
+
+    /// Milliseconds since the last PCM chunk, or -1 if none this session.
+    private var audioAgeMs: Int {
+        lastAudioChunkAt.map { Int(Date().timeIntervalSince($0) * 1000) } ?? -1
+    }
+
+    /// One line describing whether Personal AI can take the next question.
+    private var personalAIListeningSnapshot: String {
+        "session=\(sessionGeneration) state=\(state) enabled=\(isEnabledIntent) purpose=\(sessionPurpose.rawValue) automatic=\(isAutomaticPersonalAISession) armed=\(askPersonalAIArmed) fragments=\(askPersonalAIQuestionFragments.count) answersInFlight=\(personalAIAnswersInFlight) audioAgeMs=\(audioAgeMs) audioStalled=\(personalAIAudioStalledSince != nil) followLive=\(followLive) displayState=\(currentTurnDisplayState)"
+    }
+
+    private func startPersonalAIAudioWatchdog() {
+        personalAIAudioWatchdogTask?.cancel()
+        personalAIAudioStalledSince = nil
+        let generation = sessionGeneration
+        let startedAt = Date()
+        personalAIAudioWatchdogTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(1))
+                guard !Task.isCancelled, let self, self.sessionGeneration == generation,
+                      self.isEnabledIntent, self.sessionPurpose == .personalAI else { return }
+                let lastAudio = self.lastAudioChunkAt ?? startedAt
+                if self.personalAIAudioStalledSince == nil, Date().timeIntervalSince(lastAudio) >= Self.personalAIAudioStallThreshold {
+                    self.personalAIAudioStalledSince = lastAudio
+                    Self.paLog("G2_PA_AUDIO_STALLED", "noPcmForMs=\(Int(Date().timeIntervalSince(lastAudio) * 1000)) everReceived=\(self.lastAudioChunkAt != nil) \(self.personalAIListeningSnapshot)")
+                }
+            }
+        }
+    }
+
+    static func isAddressedToPersonalAI(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        if trimmed.hasSuffix("?") { return true }
+        if PersonalQuestionShape.opensWithQuestionWord(trimmed) || PersonalQuestionShape.asksAboutOneself(trimmed) { return true }
+        if !CommandInterpreter().interpret(trimmed).isEmpty { return true }
+        let firstWord = trimmed.lowercased().split(whereSeparator: { !$0.isLetter && $0 != "'" && $0 != "’" }).first.map(String.init) ?? ""
+        return personalAIRequestStarters.contains(firstWord)
+    }
+
+    /// The automatic session's gate (user decision 2026-12-09): an explicit
+    /// question/request/memory command, or ANY utterance of two or more
+    /// words. Only lone words with no "?" ("Окей", "Hello") are ignored —
+    /// the same word count `isIncompleteAskPersonalAIQuestion` uses.
+    static func passesAutomaticPersonalAIGate(_ text: String) -> Bool {
+        if isAddressedToPersonalAI(text) { return true }
+        let words = text.split(whereSeparator: \.isWhitespace).filter { $0.contains(where: \.isLetter) || $0.contains(where: \.isNumber) }
+        return words.count >= 2
+    }
+
+    private static let personalAIRequestStarters: Set<String> = [
+        "скажи", "розкажи", "нагадай", "підкажи", "поясни", "назви",
+        "tell", "remind", "explain", "name",
+        "sag", "sage", "erzähl", "erinnere", "erkläre",
+        "powiedz", "przypomnij", "wyjaśnij",
+    ]
+
+    /// A fragment, not a question: one word with no "?" (the recognizer adds
+    /// no punctuation, so a lone word is almost always a cut-off start or
+    /// noise — the physical "Hello" case). Speech still going when the wait
+    /// for the rest ran out (`continuationCapped`) no longer refuses a
+    /// question already collected: in Live Translation that speech is
+    /// usually someone else talking, and refusing left the wearer with no
+    /// answer to a complete question.
+    static func isIncompleteAskPersonalAIQuestion(_ text: String, completedBy reason: String) -> Bool {
+        let words = text.split(whereSeparator: \.isWhitespace).filter { $0.contains(where: \.isLetter) || $0.contains(where: \.isNumber) }
+        return words.count < 2 && !text.hasSuffix("?")
+    }
+
+    private func showAskPersonalAIIncompleteQuestion(thenListenForNextQuestion: Bool = false) {
+        Task { [weak self] in
+            guard let self, !self.askPersonalAIArmed else { return }
+            if !self.followLive { self.displayMode = .followLive }
+            do {
+                try await self.glassesTransport.sendText(
+                    thenListenForNextQuestion ? Self.personalAISessionIncompleteQuestionFeedback : Self.askPersonalAIIncompleteQuestionFeedback
+                )
+            } catch {
+                DiagnosticTrace.log("G2_ASK_AI_INCOMPLETE", "displayFailed error=\(type(of: error))")
+            }
+            if thenListenForNextQuestion {
+                self.lastPersonalAIOutcomeAt = Date()
+                self.armNextPersonalAIQuestion()
+            }
+        }
+    }
+
+    /// Tells the wearer the tap expired without a question. Its own task:
+    /// the caller (the arm-timeout task) was just cancelled by the disarm.
+    /// Skipped if a newer tap has already armed again — its "Personal AI…"
+    /// must stay up.
+    private func showAskPersonalAINoQuestion() {
+        Task { [weak self] in
+            guard let self, !self.askPersonalAIArmed else { return }
+            DiagnosticTrace.log("G2_ASK_AI_NO_QUESTION", "shown=yes")
+            if !self.followLive {
+                self.displayMode = .followLive
+            }
+            do {
+                try await self.glassesTransport.sendText(Self.askPersonalAINoQuestionFeedback)
+            } catch {
+                DiagnosticTrace.log("G2_ASK_AI_NO_QUESTION", "displayFailed error=\(type(of: error))")
+            }
         }
     }
 
@@ -1364,6 +2180,10 @@ final class AIConversationEngine {
     }
 
     private func returnToLive(reason: String) async {
+        // Double tap: re-sends the latest turn's pages — never a new
+        // generation (no pipeline call from here).
+        let latest = agentContextStore.session.latestTurn
+        DiagnosticTrace.log("G2_DOUBLE_TAP_REDISPLAY", "reason=\(reason) session=\(sessionGeneration) purpose=\(sessionPurpose.rawValue) displayStateBefore=\(currentTurnDisplayState) latestTurnID=\(latest?.id.uuidString ?? "none") latestIsPersonalAIAnswer=\(latest.map { $0.isAskPersonalAIQuery && $0.suggestedReplies.contains(where: \.isDirectAnswer) } ?? false) regenerates=no")
         DiagnosticTrace.log("DISPLAY_MODE_CHANGED", "mode=followLive reason=\(reason)")
         displayMode = .followLive
         await redisplayLiveContent()
@@ -1481,6 +2301,17 @@ final class AIConversationEngine {
             } else {
                 DiagnosticTrace.log("TRANSCRIBER_STREAM_ENDED", "state=\(state) isEnabledIntent=\(isEnabledIntent)")
             }
+            // Automatic Personal AI only (Live Translation unchanged below):
+            // leaving `isEnabledIntent` set with a dead stream wedged the
+            // loop — auto-start, recovery and reconnect all require
+            // `!isEnabledIntent`, and a G2 tap was ignored as "session
+            // active". End it as a recoverable failure instead, so
+            // `schedulePersonalAIRecovery` restarts listening by itself.
+            if !Task.isCancelled, isEnabledIntent, sessionPurpose == .personalAI, isAutomaticPersonalAISession {
+                Self.paLog("G2_PA_SESSION", "streamEndedOnItsOwn recovering=yes \(personalAIListeningSnapshot)")
+                await terminateSession(reason: "sttStreamEnded", fatal: true, source: "consume", error: nil)
+                return
+            }
             if state == .listening {
                 if isEnabledIntent {
                     DiagnosticTrace.log("UNEXPECTED_SESSION_END", "reason=streamEndedWithoutErrorOrStopRequest")
@@ -1537,10 +2368,16 @@ final class AIConversationEngine {
         // screen (see `utteranceSequence`'s doc comment), then clear all
         // partial-streaming state so the NEXT utterance starts fresh.
         let reusedSequence = utteranceSequence
+        let finalUtteranceID = utteranceID
+        // Whether THIS utterance's provisional page is what G2 shows right
+        // now — if the utterance is then dropped (no turn), whatever it
+        // covered must come back (see `restoreAskAnswerHiddenByDroppedUtterance`).
+        let droppedPageWasOnScreen = finalUtteranceID.map { currentTurnDisplayState == .streaming(utteranceID: $0) } ?? false
         resetUtteranceState()
 
         guard !text.isEmpty else {
             DiagnosticTrace.log("SHORT_UTTERANCE_TRACE", "REJECTED reason=emptyAfterTrim")
+            await restoreAskAnswerHiddenByDroppedUtterance(droppedPageWasOnScreen, reason: "emptyAfterTrim")
             return
         }
 
@@ -1561,6 +2398,7 @@ final class AIConversationEngine {
         if let last = lastFinalReceived, last.text.caseInsensitiveCompare(text) == .orderedSame,
            now.timeIntervalSince(last.at) < duplicateSuppressionWindow {
             DiagnosticTrace.log("SHORT_UTTERANCE_TRACE", "DEDUPE_REJECTED text=\"\(text)\" secondsSinceLast=\(now.timeIntervalSince(last.at))")
+            await restoreAskAnswerHiddenByDroppedUtterance(droppedPageWasOnScreen, reason: "duplicate")
             return
         }
         DiagnosticTrace.log("SHORT_UTTERANCE_TRACE", "DEDUPE_PASSED text=\"\(text)\"")
@@ -1572,21 +2410,106 @@ final class AIConversationEngine {
         // browsing here too.
         reclaimLiveDisplayIfBrowsingReplies(reason: "newSpeechFinal")
 
-        guard let languageCode = await resolveSourceLanguage(for: text) else {
-            DiagnosticTrace.log("SHORT_UTTERANCE_TRACE", "REJECTED reason=languageUndetectable text=\"\(text)\"")
+        // Single-tap "Ask Personal AI" — one-shot consumption. Read AND
+        // clear together, right here, so this finalized utterance is the
+        // ONLY thing that can ever consume an armed tap (a partial never
+        // reaches this function at all — see `handlePartial(_:)` vs.
+        // `prepareAndDispatch(final:)`). Deliberately BEFORE language
+        // resolution: an Ask AI question is very often spoken in the
+        // wearer's own language (commonly Ukrainian, which Conversation
+        // mode correctly ignores below) — the explicit tap is the intent,
+        // not the detected source language.
+        //
+        // Except the final of speech that was already in progress when the
+        // tap arrived (`askPersonalAIPreTapUtteranceID`) — that is the
+        // conversation, not the question; it's routed as ordinary speech
+        // and the arm stays for the question that follows.
+        // A final starting inside the pre-tap-tail window (with or without
+        // partials) may be that same remainder — collected, but marked (see
+        // `askPersonalAIPreTapTailDeadline`).
+        let isUnstreamedPreTapTail = finalUtteranceID == nil && (askPersonalAIPreTapTailDeadline.map { turnStartTime < $0 } ?? false)
+        if finalUtteranceID == nil { askPersonalAIPreTapTailDeadline = nil }
+        let isPossibleTail = askPersonalAIArmed && ((finalUtteranceID != nil && finalUtteranceID == askPersonalAIPossibleTailUtteranceID) || isUnstreamedPreTapTail)
+        if isPossibleTail { askPersonalAIPossibleTailUtteranceID = nil }
+        let startedBeforeTap = askPersonalAIArmed && finalUtteranceID != nil && finalUtteranceID == askPersonalAIPreTapUtteranceID
+        let isAskAITurn = askPersonalAIArmed && !startedBeforeTap
+        let askID = askPersonalAIArmID
+        if startedBeforeTap {
+            askPersonalAIPreTapUtteranceID = nil
+            DiagnosticTrace.log("G2_ASK_AI_UTTERANCE_SKIPPED", "askID=\(askID?.uuidString ?? "none") transcript=final reason=startedBeforeTap textHash=\(DiagnosticTrace.safeHash(text)) textLen=\(text.count)")
+        }
+        if isAskAITurn {
+            DiagnosticTrace.log("G2_ASK_AI_UTTERANCE_ACCEPTED", "askID=\(askID?.uuidString ?? "none") transcript=final hadPartials=\(finalUtteranceID != nil ? "yes" : "no") textHash=\(DiagnosticTrace.safeHash(text)) textLen=\(text.count)")
+            // A question asked with a pause arrives as several finals —
+            // collected and sent as one (see `collectAskPersonalAIQuestionFragment`).
+            collectAskPersonalAIQuestionFragment(text, turnStartTime: turnStartTime, reusedSequence: reusedSequence, possibleTail: isPossibleTail)
             return
         }
-        lastRecognizedPhrase = text
-        DiagnosticTrace.log("SHORT_UTTERANCE_TRACE", "LANGUAGE_ACCEPTED text=\"\(text)\" language=\(languageCode)")
-        DiagnosticTrace.log("UPSTREAM_TRACE", "LANGUAGE_DETECTED language=\(languageCode)")
-        guard languageCode != Self.ukrainianLanguageCode else {
-            DiagnosticTrace.log("UPSTREAM_TRACE", "UKRAINIAN_IGNORED")
-            DiagnosticTrace.log("SHORT_UTTERANCE_TRACE", "HANDOFF_REJECTED reason=ukrainian text=\"\(text)\"")
+        guard sessionPurpose == .liveTranslation else {
+            DiagnosticTrace.log("G2_ASK_AI_UTTERANCE_SKIPPED", "transcript=final reason=personalAISessionNotTranslating textHash=\(DiagnosticTrace.safeHash(text))")
             return
         }
-        DiagnosticTrace.log("UPSTREAM_TRACE", "FOREIGN_LANGUAGE_ACCEPTED language=\(languageCode)")
-        DiagnosticTrace.log("SHORT_UTTERANCE_TRACE", "HANDOFF_ACCEPTED text=\"\(text)\" language=\(languageCode)")
 
+        // (An Ask AI question never reaches here: it bypasses
+        // `resolveSourceLanguage`/the Auto-lock entirely — see
+        // `finishAskPersonalAIQuestion` and `askPersonalAILanguageCode`.)
+        let languageCode: String
+        do {
+            guard let resolved = await resolveSourceLanguage(for: text) else {
+                DiagnosticTrace.log("SHORT_UTTERANCE_TRACE", "REJECTED reason=languageUndetectable text=\"\(text)\"")
+                await restoreAskAnswerHiddenByDroppedUtterance(droppedPageWasOnScreen, reason: "languageUndetectable")
+                return
+            }
+            lastRecognizedPhrase = text
+            DiagnosticTrace.log("SHORT_UTTERANCE_TRACE", "LANGUAGE_ACCEPTED text=\"\(text)\" language=\(resolved)")
+            DiagnosticTrace.log("UPSTREAM_TRACE", "LANGUAGE_DETECTED language=\(resolved)")
+            guard resolved != Self.ukrainianLanguageCode else {
+                DiagnosticTrace.log("UPSTREAM_TRACE", "UKRAINIAN_IGNORED")
+                DiagnosticTrace.log("SHORT_UTTERANCE_TRACE", "HANDOFF_REJECTED reason=ukrainian text=\"\(text)\"")
+                #if DEBUG
+                // Physical G2 trace (structural only — a category label and a
+                // one-way hash, never the transcript itself). This is the
+                // FIRST possible point of failure in the whole pipeline: a
+                // turn rejected here never reaches `generateSuggestedReplies`
+                // at all, so NO reply — direct or generic — can ever appear.
+                DiagnosticTrace.log("G2_TURN", "rejected reason=ukrainianSource textHash=\(DiagnosticTrace.safeHash(text))")
+                #endif
+                await restoreAskAnswerHiddenByDroppedUtterance(droppedPageWasOnScreen, reason: "ukrainianSource")
+                return
+            }
+            languageCode = resolved
+            DiagnosticTrace.log("UPSTREAM_TRACE", "FOREIGN_LANGUAGE_ACCEPTED language=\(languageCode)")
+            DiagnosticTrace.log("SHORT_UTTERANCE_TRACE", "HANDOFF_ACCEPTED text=\"\(text)\" language=\(languageCode)")
+        }
+        commitTurn(text: text, languageCode: languageCode, isAskAITurn: false, askID: nil, turnStartTime: turnStartTime, reusedSequence: reusedSequence)
+    }
+
+    /// **Live Translation: why an answer "needed a double tap".** Every
+    /// utterance's partials go to G2 at once (`displayPartial`), before
+    /// anyone knows whether its final will be kept. When the final is then
+    /// dropped — Ukrainian, undetectable language, duplicate, empty — no
+    /// turn is created, so nothing ever replaced that provisional page: G2
+    /// stayed on it and the Personal AI answer it had covered came back
+    /// only with a double tap (`returnToLive` → `redisplayLiveContent`,
+    /// which shows the latest turn — still the answered question). Now the
+    /// answer is restored the moment its cover turns out to be nothing.
+    /// Scoped to a Personal AI answer: ordinary translation display is
+    /// unchanged.
+    private func restoreAskAnswerHiddenByDroppedUtterance(_ droppedPageWasOnScreen: Bool, reason: String) async {
+        guard droppedPageWasOnScreen, sessionPurpose == .liveTranslation, followLive,
+              !askPersonalAIArmed,   // a new question is being asked — never put an old answer up
+              let latest = agentContextStore.session.latestTurn,
+              latest.isAskPersonalAIQuery, latest.suggestedReplies.contains(where: \.isDirectAnswer)
+        else { return }
+        DiagnosticTrace.log("G2_ASK_AI_ANSWER_RESTORED", "turnID=\(latest.id) coveredBy=droppedUtterance reason=\(reason)")
+        await redisplayLiveContent()
+        currentTurnDisplayState = .withReplies(turnID: latest.id, replyCount: latest.suggestedReplies.count)
+    }
+
+    /// Creates, records and dispatches one turn — shared by ordinary speech
+    /// (`prepareAndDispatch(final:)`) and a completed Personal AI question
+    /// (`finishAskPersonalAIQuestion`).
+    private func commitTurn(text: String, languageCode: String, isAskAITurn: Bool, askID: UUID?, turnStartTime: Date, reusedSequence: Int?) {
         // Turn id assigned NOW, before any async work, and the turn
         // appended immediately with no translation yet (filled in later
         // via agentContextStore.updateTurn(_:) once the translation task
@@ -1598,9 +2521,13 @@ final class AIConversationEngine {
         let turn = ConversationTurn.liveConversationTurn(
             originalText: text,
             detectedLanguage: languageCode,
-            ukrainianTranslation: nil
+            ukrainianTranslation: nil,
+            isAskPersonalAIQuery: isAskAITurn
         )
         DiagnosticTrace.log("TURN_RECEIVED", "id=\(turn.id) text=\"\(text.prefix(60))\" language=\(languageCode)")
+        if isAskAITurn {
+            DiagnosticTrace.log("G2_ASK_AI_TURN", "askID=\(askID?.uuidString ?? "none") turnID=\(turn.id)")
+        }
         DiagnosticTrace.log("AI_CONVERSATION_FINAL", "turnID=\(turn.id) text=\"\(text.prefix(60))\" language=\(languageCode)")
         DiagnosticTrace.log("FINAL_TRANSCRIPT_RECEIVED", "turnID=\(turn.id) text=\"\(text.prefix(60))\"")
         sessionMetrics.finalTranscriptCount += 1
@@ -1692,6 +2619,7 @@ final class AIConversationEngine {
         }
 
         let now = Date()
+        lastPartialAt = now
         if utteranceID == nil {
             // New speech starting: if the user was browsing reply pages
             // for the previous turn, reclaim the live display right now
@@ -1702,6 +2630,15 @@ final class AIConversationEngine {
             reclaimLiveDisplayIfBrowsingReplies(reason: "newSpeechPartial")
             let newUtteranceID = UUID()
             utteranceID = newUtteranceID
+            if let tailDeadline = askPersonalAIPreTapTailDeadline {
+                askPersonalAIPreTapTailDeadline = nil
+                if askPersonalAIArmed, now < tailDeadline {
+                    // Speech resumed right after the restart: possibly the
+                    // rest of the phrase that was being spoken at the tap.
+                    askPersonalAIPossibleTailUtteranceID = newUtteranceID
+                    DiagnosticTrace.log("G2_ASK_AI_PRE_TAP_TAIL", "askID=\(askPersonalAIArmID?.uuidString ?? "none") utteranceID=\(newUtteranceID.uuidString) handling=heldAsPossibleTail")
+                }
+            }
             sessionMetrics.utteranceCount += 1
             DiagnosticTrace.log("UTTERANCE_COUNT", "value=\(sessionMetrics.utteranceCount)")
             turnSequenceCounter += 1
@@ -1752,6 +2689,18 @@ final class AIConversationEngine {
     private func handleStreamingDecision(_ decision: AdaptiveStreamingTranslationBuffer.Decision, arrivedAt: Date) {
         guard case .ready(let text, let revision) = decision else { return }
         guard let utteranceID, let utteranceSequence else { return }
+        // **Personal AI session: no provisional pages.** Root cause of "the
+        // answer appears only after a double tap": every utterance's
+        // partial was put on G2 as a streaming page (Live Translation's
+        // behaviour). In a Personal AI session most speech is then ignored
+        // (not addressed to Personal AI) or is the next question — no turn
+        // replaced that page, so it covered the answer until a double tap
+        // (`returnToLive` → `redisplayLiveContent`) re-sent the latest turn.
+        // G2 here shows only Personal AI outcomes; nothing is translated.
+        guard sessionPurpose == .liveTranslation else {
+            DiagnosticTrace.log("G2_PA_PARTIAL_NOT_DISPLAYED", "session=\(sessionGeneration) utteranceID=\(utteranceID.uuidString) revision=\(revision) displayState=\(currentTurnDisplayState)")
+            return
+        }
         DiagnosticTrace.log("STREAM_CHUNK_READY", "utteranceID=\(utteranceID.uuidString) revision=\(revision) text=\"\(text.prefix(60))\"")
 
         // Backpressure favors recency: at most one streaming translate
@@ -1898,6 +2847,193 @@ final class AIConversationEngine {
         }
     }
 
+    /// Ask Personal AI's own, much shorter counterpart to `processTurn` —
+    /// no translation, no translation-only header display. Mirrors exactly
+    /// the staleness-claim discipline `processTurn` uses right before
+    /// dispatching `generateSuggestedReplies` (claim `highestDisplayedTurnSequence`
+    /// synchronously, before any `await`, so two turns racing each other
+    /// can't both decide they're the newest), then hands the question to
+    /// `personalAIAnswerer` — the shared JARVIS pipeline — and to nothing
+    /// else. Unlike an ordinary turn, losing the staleness race to
+    /// someone else's speech does not drop it — the wearer explicitly
+    /// asked, and the answer is still wanted.
+    private func processAskPersonalAITurn(_ turn: ConversationTurn, sequence: Int, turnStartTime: Date) async {
+        let turnID = turn.id
+        // This is now the newest question: any earlier question's answer
+        // that is still being generated will not be shown over it.
+        latestAskPersonalAISequence = max(latestAskPersonalAISequence, sequence)
+        DiagnosticTrace.log("G2_ASK_AI_CYCLE", "started turnID=\(turnID) sequence=\(sequence) generation=\(sessionGeneration)")
+        // An explicit question is never dropped because someone else's
+        // speech displayed first — its answer is gated on newer Ask AI
+        // answers only (`highestDisplayedAskAISequence`).
+        if sequence >= highestDisplayedTurnSequence {
+            highestDisplayedTurnSequence = sequence
+            pruneReplyPresentationsOlderThan(sequence)
+        } else {
+            DiagnosticTrace.log("REAL_TURN_TRACE", "ASK_AI_DISPATCH turnID=\(turnID) newerSpeechDisplayed=yes")
+        }
+
+        if let personalAIAnswerer {
+            let generation = sessionGeneration
+            let answerTask = Task { [weak self] in
+                guard let self else { return }
+                await self.answerAskPersonalAITurn(turn, answerer: personalAIAnswerer, sequence: sequence, turnStartTime: turnStartTime, generation: generation)
+            }
+            turnTasks.append(answerTask)
+            DiagnosticTrace.log("TURN_PIPELINE_RELEASED", "id=\(turnID) reason=askAIDispatchedToPipeline")
+            return
+        }
+
+        // No Personal AI wired: say so on G2. A suggested-reply generator
+        // never answers a Personal AI question in its place.
+        DiagnosticTrace.log("G2_PERSONAL_AI_PIPELINE", "noAnswerer turnID=\(turnID)")
+        let noAnswerTask = Task { [weak self] in
+            guard let self else { return }
+            await self.showAskPersonalAINoAnswer(turn: turn, sequence: sequence, reason: "noAnswerer", sessionContinues: false)
+            guard !Task.isCancelled else { return }
+            self.endPersonalAISessionSoon(reason: "personalAINoAnswerer")
+        }
+        turnTasks.append(noAnswerTask)
+        DiagnosticTrace.log("TURN_PIPELINE_RELEASED", "id=\(turnID) reason=askAINoAnswerer")
+    }
+
+    /// **G2 Personal AI → JARVIS pipeline.** The question goes to
+    /// `personalAIAnswerer` (the shared `JarvisTurnPipeline`) and its answer
+    /// is shown through the SAME presentation as before
+    /// (`displayReplyRegion`, a "Personal AI:" block). No suggested-reply
+    /// generator runs for this turn and nothing is written to Glasses Chat
+    /// — the exchange lives in Personal AI's own "Even G2" conversation.
+    ///
+    /// The pipeline runs in its own task: a timeout or `stop()` never
+    /// cancels it, so the question and its answer are always recorded in
+    /// history and memory. What the timeout/stop decide is only whether the
+    /// answer is SHOWN: after `repliesTimeout` G2 shows "no answer", and an
+    /// answer arriving after its session ended (or a new one began) is not
+    /// displayed.
+    private func answerAskPersonalAITurn(
+        _ turn: ConversationTurn,
+        answerer: any PersonalAIQuestionAnswering,
+        sequence: Int,
+        turnStartTime: Date,
+        generation: Int
+    ) async {
+        let turnID = turn.id
+        DiagnosticTrace.log("G2_PERSONAL_AI_PIPELINE", "dispatched turnID=\(turnID) textHash=\(DiagnosticTrace.safeHash(turn.originalText))")
+        let question = turn.originalText
+        // `textHash` equals the pipeline's own `PERSONAL_AI_G2 … turnHash=`,
+        // which carries retrieval (retrieved/semantic counts), facts given to
+        // the generator and the provider that actually answered.
+        DiagnosticTrace.log("G2_PA_REQUEST", "requestID=\(turnID) session=\(generation) recognized=\"\(question.prefix(160))\"")
+        Self.paLog("G2_PA_REQUEST", "stage=begin requestID=\(turnID) textHash=\(DiagnosticTrace.safeHash(question.trimmingCharacters(in: .whitespacesAndNewlines))) textLen=\(question.count) \(personalAIListeningSnapshot)")
+        personalAIAnswersInFlight += 1
+        defer {
+            // Only this session's count — a late answer from an ended
+            // session never touches the next one's idle timeout.
+            if generation == sessionGeneration {
+                personalAIAnswersInFlight = max(0, personalAIAnswersInFlight - 1)
+                lastPersonalAIOutcomeAt = Date()
+            }
+            Self.paLog("G2_PA_LISTENING_STATE", "afterRequestID=\(turnID) \(personalAIListeningSnapshot)")
+        }
+        let work = Task { await answerer.answerG2Question(question) }
+        let outcome = await Self.awaitPersonalAIAnswer(work, timeout: askPersonalAIAnswerTimeout)
+
+        let outcomeLabel: String
+        switch outcome {
+        case .timedOut: outcomeLabel = "timedOut"
+        case .answered(nil): outcomeLabel = "noAnswer"
+        case .answered(let answer?): outcomeLabel = "answered provider=\(answer.provider.rawValue) answerLen=\(answer.text.count) answerHash=\(DiagnosticTrace.safeHash(answer.text))"
+        }
+        Self.paLog("G2_PA_REQUEST", "stage=end requestID=\(turnID) session=\(generation) outcome=\(outcomeLabel)")
+        let isCurrentSession = !Task.isCancelled && generation == sessionGeneration && isEnabledIntent
+        guard isCurrentSession else {
+            DiagnosticTrace.log("G2_PERSONAL_AI_PIPELINE", "notDisplayed turnID=\(turnID) reason=sessionEnded")
+            return
+        }
+        guard sequence >= latestAskPersonalAISequence else {
+            DiagnosticTrace.log("G2_PERSONAL_AI_PIPELINE", "notDisplayed turnID=\(turnID) reason=newerQuestionAsked")
+            return
+        }
+
+        switch outcome {
+        case .timedOut:
+            DiagnosticTrace.log("G2_PERSONAL_AI_PIPELINE", "timedOut turnID=\(turnID) pipelineContinues=yes")
+            await showAskPersonalAINoAnswer(turn: turn, sequence: sequence, reason: "timeout")
+        case .answered(nil):
+            DiagnosticTrace.log("G2_PERSONAL_AI_PIPELINE", "noAnswer turnID=\(turnID)")
+            await showAskPersonalAINoAnswer(turn: turn, sequence: sequence, reason: "emptyAnswer")
+        case .answered(let answer?):
+            DiagnosticTrace.log("G2_PERSONAL_AI_PIPELINE", "answered turnID=\(turnID) provider=\(answer.provider.rawValue) answerLen=\(answer.text.count)")
+            var updatedTurn = turn
+            updatedTurn.suggestedReplies = [
+                SuggestedReply(originalLanguageText: answer.text, ukrainianText: answer.text, ordering: 0, isDirectAnswer: true)
+            ]
+            agentContextStore.updateTurn(updatedTurn)
+            DiagnosticTrace.log("G2_PA_ANSWER_DISPLAY", "stage=begin requestID=\(turnID) session=\(generation) purpose=\(sessionPurpose.rawValue) automatic=\(isAutomaticPersonalAISession) followLive=\(followLive) displayState=\(currentTurnDisplayState) sequence=\(sequence) highestDisplayed=\(highestDisplayedTurnSequence)")
+            let displayed = await displayReplyRegion(
+                turn: updatedTurn, sequence: sequence, source: .local,
+                isMeeting: effectiveDisplayProfile == .meeting, turnStartTime: turnStartTime,
+                graceElapsed: true
+            )
+            DiagnosticTrace.log("G2_PA_ANSWER_DISPLAY", "stage=end requestID=\(turnID) session=\(generation) result=\(displayed ? "sentToG2" : "notSent") displayState=\(currentTurnDisplayState)")
+        }
+        // A Personal AI session does NOT end here: it was re-armed for the
+        // next question when this one was sent (`armNextPersonalAIQuestion`)
+        // and ends on its idle timeout.
+    }
+
+    enum PersonalAIAnswerWait: Equatable {
+        case answered(PersonalAIQuestionAnswer?)
+        case timedOut
+    }
+
+    /// Waits for `work` up to `timeout` WITHOUT cancelling it — whichever
+    /// comes first resumes the caller; `work` always runs to completion.
+    static func awaitPersonalAIAnswer(
+        _ work: Task<PersonalAIQuestionAnswer?, Never>,
+        timeout: Duration
+    ) async -> PersonalAIAnswerWait {
+        await withCheckedContinuation { (continuation: CheckedContinuation<PersonalAIAnswerWait, Never>) in
+            let once = ResumeOnce(continuation)
+            Task { @MainActor in once.resume(.answered(await work.value)) }
+            Task { @MainActor in
+                try? await Task.sleep(for: timeout)
+                once.resume(.timedOut)
+            }
+        }
+    }
+
+    @MainActor
+    private final class ResumeOnce {
+        private var continuation: CheckedContinuation<PersonalAIAnswerWait, Never>?
+        init(_ continuation: CheckedContinuation<PersonalAIAnswerWait, Never>) { self.continuation = continuation }
+        func resume(_ value: PersonalAIAnswerWait) {
+            continuation?.resume(returning: value)
+            continuation = nil
+        }
+    }
+
+    /// An Ask Personal AI question that ended with nothing to show says so
+    /// on G2 — unless a newer Ask AI answer is already up. No-op for an
+    /// ordinary turn (no replies there just means the translation stays).
+    private func showAskPersonalAINoAnswer(turn: ConversationTurn, sequence: Int, reason: String, sessionContinues: Bool = true) async {
+        guard turn.isAskPersonalAIQuery, !Task.isCancelled, sequence > highestDisplayedAskAISequence,
+              sequence >= latestAskPersonalAISequence else { return }
+        highestDisplayedAskAISequence = sequence
+        DiagnosticTrace.log("G2_ASK_AI_NO_ANSWER", "turnID=\(turn.id) reason=\(reason)")
+        // This note replaces the screen like the answer would; the display
+        // is live again, not still "browsing" under it.
+        if !followLive {
+            displayMode = .followLive
+            DiagnosticTrace.log("DISPLAY_MODE_CHANGED", "mode=followLive reason=askAINoAnswer turnID=\(turn.id)")
+        }
+        do {
+            try await glassesTransport.sendText(sessionContinues && sessionPurpose == .personalAI ? Self.personalAISessionNoAnswerFeedback : Self.askPersonalAINoAnswerFeedback)
+        } catch {
+            DiagnosticTrace.log("G2_ASK_AI_NO_ANSWER", "turnID=\(turn.id) displayFailed error=\(type(of: error))")
+        }
+    }
+
     /// The independent, per-turn pipeline: translation (bounded by
     /// `translationTimeout`) → G2 display (skipped if a newer turn has
     /// already superseded this one) → Glasses Chat persistence (best-
@@ -1910,6 +3046,19 @@ final class AIConversationEngine {
     private func processTurn(_ turn: ConversationTurn, text: String, languageCode: String, turnStartTime: Date, sequence: Int) async {
         let turnID = turn.id
         DiagnosticTrace.log("TURN_PROCESSING_STARTED", "turnID=\(turnID) sequence=\(sequence)")
+
+        // Ask Personal AI turns skip translation entirely — translating a
+        // question the wearer already understands (very often already in
+        // Ukrainian) into Ukrainian is meaningless, and the direct-answer
+        // presentation lane doesn't need it: `GlassesPresentationLayer
+        // .pages(for:)`'s `isDirectAnswer` branch renders independently of
+        // `turn.ukrainianTranslation`. Reply generation (the actual
+        // Personal AI answer) is dispatched exactly like an ordinary
+        // turn's — same staleness bookkeeping, same `generateSuggestedReplies`.
+        if turn.isAskPersonalAIQuery {
+            await processAskPersonalAITurn(turn, sequence: sequence, turnStartTime: turnStartTime)
+            return
+        }
 
         DiagnosticTrace.log("UPSTREAM_TRACE", "TRANSLATION_START text=\"\(text.prefix(60))\"")
         DiagnosticTrace.log("POST_STT_TRACE", "TRANSLATION_REQUEST_SENT language=\(languageCode)")
@@ -2195,6 +3344,26 @@ final class AIConversationEngine {
         DiagnosticTrace.log("LANGUAGE_AUTO_DETECTED", "detected=\(detected ?? "nil") text=\"\(text.prefix(60))\"")
 
         guard let detected else {
+            // Physical G2 trace fix (STEP 1): `NLLanguageRecognizer`'s
+            // confidence can genuinely fall under threshold for a short
+            // Cyrillic phrase (proven physically: "Як тебе звати" — see
+            // this file's own investigation notes on the physical-retest
+            // pipeline). Reusing a non-Cyrillic locked language here is
+            // exactly that bug: a Ukrainian utterance silently inheriting
+            // an earlier English/German/Polish lock and being processed
+            // under the wrong language for the rest of the pipeline.
+            // Cyrillic script alone is a cheap, unambiguous signal the
+            // locked language (always en/de/pl — see `primarySourceLanguages`)
+            // cannot be right, independent of the recognizer's own
+            // confidence. Mirrors the "confident non-primary detection"
+            // branch below exactly: trusted for THIS turn only, the lock
+            // itself is left untouched — never "uk" as a NEW lock, since
+            // Ukrainian must never anchor an Auto session (there is
+            // nothing to translate Ukrainian into Ukrainian for).
+            if CyrillicScript.isPresent(in: text) {
+                DiagnosticTrace.log("LANGUAGE_AUTO_CYRILLIC_OVERRIDE", "from=\(locked) reason=undetectableButCyrillic text=\"\(text.prefix(60))\"")
+                return Self.ukrainianLanguageCode
+            }
             DiagnosticTrace.log("LANGUAGE_AUTO_REUSED", "language=\(locked) reason=undetectable text=\"\(text.prefix(60))\"")
             return locked
         }
@@ -2260,8 +3429,31 @@ final class AIConversationEngine {
     /// history), only the G2 *display* update is skipped when stale.
     private func generateSuggestedReplies(for turn: ConversationTurn, sequence: Int, turnStartTime: Date) async {
         guard !Task.isCancelled else { return }
+        // A G2 Personal AI question is answered only by the JARVIS pipeline
+        // (`answerAskPersonalAITurn`) — never by a suggested-reply
+        // generator. Checked before anything (including
+        // `REPLIES_GENERATION_STARTED`) so no generator can start for it.
+        guard !turn.isAskPersonalAIQuery else {
+            DiagnosticTrace.log("G2_PERSONAL_AI_PIPELINE", "suggestedRepliesBlocked turnID=\(turn.id)")
+            return
+        }
         let turnID = turn.id
         DiagnosticTrace.log("REPLIES_GENERATION_STARTED", "turnID=\(turnID)")
+        #if DEBUG
+        // Physical G2 trace — proves the turn actually reached reply
+        // generation at all (the complementary "rejected" marker lives at
+        // the Ukrainian-source gate in `handleFinalTranscript`, the only
+        // earlier point a turn can be dropped before this). Structural
+        // only: language code and a one-way hash, never the transcript.
+        DiagnosticTrace.log("G2_TURN", "received turnID=\(turnID) detectedLanguage=\(turn.detectedLanguage ?? "nil") textHash=\(DiagnosticTrace.safeHash(turn.originalText))")
+        // Multi-turn lifecycle forensic (restored-baseline acceptance
+        // investigation) — content-free: turn identity and its display
+        // ordering revision only. Lets four consecutive physical turns be
+        // proven independent (four START/REQUEST/RESULT triples, four
+        // distinct turnIDs, never a repeated or skipped one) directly from
+        // a device console capture, without relying on reply wording.
+        DiagnosticTrace.log("G2_TURN_START", "turnID=\(turnID) revision=\(sequence)")
+        #endif
 
         DiagnosticTrace.log("POST_STT_TRACE", "SUGGESTED_REPLIES_START turnID=\(turnID)")
         DiagnosticTrace.log("SUGGESTED_REPLIES_START", "turnID=\(turnID)")
@@ -2281,6 +3473,14 @@ final class AIConversationEngine {
             recentTurns: Array(agentContextStore.session.turns.filter { $0.id != turnID }.suffix(4)),
             contextItems: agentContextStore.session.contextItems
         )
+        #if DEBUG
+        // Multi-turn lifecycle forensic — see `G2_TURN_START`'s own
+        // comment. `requestID` is currently always `turnID` itself (one
+        // local generation attempt per turn); kept as its own field so a
+        // future multi-request-per-turn tier (e.g. a re-enabled remote
+        // pass) can populate it distinctly without changing this schema.
+        DiagnosticTrace.log("G2_GENERATION_REQUEST", "turnID=\(turnID) requestID=\(turnID) tier=local")
+        #endif
         let replies: [SuggestedReply]
         do {
             replies = try await generateRepliesWithTimeout(for: turn, context: context)
@@ -2293,11 +3493,17 @@ final class AIConversationEngine {
             DiagnosticTrace.log("REPLIES_TASK_END", "id=\(turnID)")
             DiagnosticTrace.log("REPLIES_GENERATION_FINISHED", "turnID=\(turnID) count=\(replies.count)")
             DiagnosticTrace.log("AI_CONVERSATION_REPLY_RESULT", "turnID=\(turnID) outcome=success count=\(replies.count)")
+            #if DEBUG
+            DiagnosticTrace.log("G2_GENERATION_RESULT", "turnID=\(turnID) requestID=\(turnID) tier=local accepted=yes reason=current")
+            #endif
         } catch is CancellationError {
             DiagnosticTrace.log("REPLIES_TASK_CANCELLED", "id=\(turnID)")
             DiagnosticTrace.log("REPLIES_GENERATION_FINISHED", "turnID=\(turnID) reason=cancelled")
             DiagnosticTrace.log("AI_CONVERSATION_REPLY_RESULT", "turnID=\(turnID) outcome=cancelled")
             DiagnosticTrace.log("TURN_PIPELINE_RELEASED", "id=\(turnID) reason=repliesCancelled")
+            #if DEBUG
+            DiagnosticTrace.log("G2_GENERATION_RESULT", "turnID=\(turnID) requestID=\(turnID) tier=local accepted=no reason=cancelled")
+            #endif
             return
         } catch is RepliesTimeoutError {
             DiagnosticTrace.log("REPLIES_TASK_TIMEOUT", "id=\(turnID)")
@@ -2305,6 +3511,10 @@ final class AIConversationEngine {
             DiagnosticTrace.log("REPLIES_GENERATION_FINISHED", "turnID=\(turnID) reason=timeout")
             DiagnosticTrace.log("AI_CONVERSATION_REPLY_RESULT", "turnID=\(turnID) outcome=timeout")
             DiagnosticTrace.log("TURN_PIPELINE_RELEASED", "id=\(turnID) reason=repliesTimeout")
+            #if DEBUG
+            DiagnosticTrace.log("G2_GENERATION_RESULT", "turnID=\(turnID) requestID=\(turnID) tier=local accepted=no reason=timeout")
+            #endif
+            await showAskPersonalAINoAnswer(turn: turn, sequence: sequence, reason: "timeout")
             return
         } catch let unavailable as LocalReplyUnavailableError {
             // Distinct from every other failure below: the local
@@ -2318,15 +3528,23 @@ final class AIConversationEngine {
             DiagnosticTrace.log("REPLIES_GENERATION_FINISHED", "turnID=\(turnID) reason=localUnavailable")
             DiagnosticTrace.log("AI_CONVERSATION_REPLY_RESULT", "turnID=\(turnID) outcome=localUnavailable reason=\(unavailable.reason)")
             DiagnosticTrace.log("TURN_PIPELINE_RELEASED", "id=\(turnID) reason=repliesLocalUnavailable")
+            #if DEBUG
+            DiagnosticTrace.log("G2_GENERATION_RESULT", "turnID=\(turnID) requestID=\(turnID) tier=local accepted=no reason=localUnavailable(\(unavailable.reason))")
+            #endif
+            await showAskPersonalAINoAnswer(turn: turn, sequence: sequence, reason: "localUnavailable")
             return
         } catch {
             DiagnosticTrace.log("LIVE_TRACE", "suggested-reply generation failed: \(error)")
             DiagnosticTrace.log("REAL_TURN_TRACE", "REPLIES failed turnID=\(turnID) error=\(error)")
             DiagnosticTrace.log("POST_STT_TRACE", "SUGGESTED_REPLIES_RESULT turnID=\(turnID) error type=\(type(of: error)) message=\(error)")
             DiagnosticTrace.log("SUGGESTED_REPLIES_RESULT", "turnID=\(turnID) error type=\(type(of: error)) message=\(error)")
+            #if DEBUG
+            DiagnosticTrace.log("G2_GENERATION_RESULT", "turnID=\(turnID) requestID=\(turnID) tier=local accepted=no reason=error(\(type(of: error)))")
+            #endif
             DiagnosticTrace.log("REPLIES_GENERATION_FINISHED", "turnID=\(turnID) reason=error")
             DiagnosticTrace.log("AI_CONVERSATION_REPLY_RESULT", "turnID=\(turnID) outcome=error errorType=\(type(of: error))")
             DiagnosticTrace.log("TURN_PIPELINE_RELEASED", "id=\(turnID) reason=repliesFailed")
+            await showAskPersonalAINoAnswer(turn: turn, sequence: sequence, reason: "error")
             return
         }
         guard !Task.isCancelled else {
@@ -2350,20 +3568,31 @@ final class AIConversationEngine {
         DiagnosticTrace.log("SUGGESTED_REPLIES_RESULT", "id=\(turnID) count=\(updatedTurn.suggestedReplies.count)")
         agentContextStore.updateTurn(updatedTurn)
 
-        guard sequence >= highestDisplayedTurnSequence else {
+        let isCurrentAskAIAnswer = turn.isAskPersonalAIQuery && sequence > highestDisplayedAskAISequence
+        guard sequence >= highestDisplayedTurnSequence || isCurrentAskAIAnswer else {
             DiagnosticTrace.log("REAL_TURN_TRACE", "DISPLAY_REQUEST skipped turnID=\(turnID) reason=staleTurn(newerTurnAlreadyDisplayed)")
             DiagnosticTrace.log("SUGGESTED_REPLIES_DISPLAY_ERROR", "turnID=\(turnID) reason=staleTurn(newerTurnAlreadyDisplayed) — a newer turn has already displayed, this update is intentionally discarded")
             DiagnosticTrace.log("TURN_PIPELINE_RELEASED", "id=\(turnID) reason=staleAfterReplies")
+            #if DEBUG
+            DiagnosticTrace.log("G2_RESULT", "rejected turnID=\(turnID) reason=staleTurn")
+            #endif
             return
         }
         // No replies to add — the translation already on screen is
         // already correct, so there's nothing to redisplay.
         guard !updatedTurn.suggestedReplies.isEmpty else {
             DiagnosticTrace.log("REAL_TURN_TRACE", "DISPLAY_REQUEST skipped turnID=\(turnID) reason=emptyReplies")
+            #if DEBUG
+            DiagnosticTrace.log("G2_RESULT", "rejected turnID=\(turnID) reason=emptyReplies")
+            #endif
             DiagnosticTrace.log("SUGGESTED_REPLIES_EMPTY", "turnID=\(turnID)")
             DiagnosticTrace.log("TURN_PIPELINE_RELEASED", "id=\(turnID) reason=noRepliesToShow")
+            await showAskPersonalAINoAnswer(turn: turn, sequence: sequence, reason: "emptyAnswer")
             return
         }
+        #if DEBUG
+        DiagnosticTrace.log("G2_RESULT", "accepted turnID=\(turnID) replyCount=\(updatedTurn.suggestedReplies.count) directAnswer=\(updatedTurn.suggestedReplies.contains(where: \.isDirectAnswer))")
+        #endif
 
         // "Glasses Chat" — persists the replies alongside their turn,
         // local-first exactly like the turn's own translation (see
@@ -2392,10 +3621,36 @@ final class AIConversationEngine {
 
         let isMeetingDisplay = effectiveDisplayProfile == .meeting
 
+        // Ask Personal AI: the reply generator already ran the full
+        // provider router (Apple → remote → heuristic) for this answer.
+        // Holding it for the remote grace window and running the remote
+        // pass again only delayed it and let a second, different answer
+        // replace it — shown now, once.
+        //
+        // Same for a grounded direct answer to a question the other person
+        // asked the wearer (`isDirectAnswer`, from shared Personal AI memory):
+        // the remote pass drafts generic suggestions and must never replace
+        // a correct personal answer with an ungrounded one.
+        if turn.isAskPersonalAIQuery || updatedTurn.suggestedReplies.contains(where: \.isDirectAnswer) {
+            #if DEBUG
+            DiagnosticTrace.log("G2_FINAL_REPLY", "turnID=\(turnID) winningTier=\(turn.isAskPersonalAIQuery ? "askPersonalAI" : "groundedDirectAnswer") suggestionCount=\(updatedTurn.suggestedReplies.count)")
+            #endif
+            await displayReplyRegion(
+                turn: updatedTurn, sequence: sequence, source: .local,
+                isMeeting: isMeetingDisplay, turnStartTime: turnStartTime,
+                graceElapsed: true
+            )
+            DiagnosticTrace.log("TURN_PIPELINE_RELEASED", "id=\(turnID) reason=askAIAnswerComplete")
+            return
+        }
+
         guard remoteReplyGenerator != nil else {
             // No DEBUG remote path — display the local replies immediately,
             // byte-for-byte the behaviour that shipped before Phase 3's
             // presentation gate.
+            #if DEBUG
+            DiagnosticTrace.log("G2_FINAL_REPLY", "turnID=\(turnID) winningTier=local suggestionCount=\(updatedTurn.suggestedReplies.count)")
+            #endif
             await displayReplyRegion(
                 turn: updatedTurn, sequence: sequence, source: .local,
                 isMeeting: isMeetingDisplay, turnStartTime: turnStartTime,
@@ -2517,6 +3772,12 @@ final class AIConversationEngine {
             }
             let now = Date()
             DiagnosticTrace.log("REPLIES_PRESENTATION", "turnSequence=\(state.sequence) source=\(source.rawValue) action=\(action)")
+            #if DEBUG
+            // Multi-turn lifecycle forensic — see `G2_TURN_START`'s own
+            // comment. The DEBUG remote-enrichment presentation chokepoint,
+            // kept schema-consistent with `displayReplyRegion`'s own marker.
+            DiagnosticTrace.log("G2_PRESENTATION", "turnID=\(turnID) requestID=\(turnID) sourceTier=\(source.rawValue)")
+            #endif
             DiagnosticTrace.log(
                 "G2_REPLY_PAGES",
                 "pageCount=\(replyPages.count) replyRegionPages=\(replyRegionPages) glossPages=\(glossPages) published=yes source=\(source.rawValue)"
@@ -2544,10 +3805,11 @@ final class AIConversationEngine {
     /// page-building the deferred `presentReplyRegion(turnID:)` mirrors.
     /// `graceElapsed` here is always `true` (this call *is* the decision to
     /// show); it only shapes the diagnostic.
+    @discardableResult
     private func displayReplyRegion(
         turn: ConversationTurn, sequence: Int, source: ReplySource,
         isMeeting: Bool, turnStartTime: Date, graceElapsed: Bool
-    ) async {
+    ) async -> Bool {
         let turnID = turn.id
         let replyPages = isMeeting
             ? GlassesPresentationLayer.meetingConversationPages(for: turn, previousTurn: previousTurn(before: turnID))
@@ -2559,13 +3821,29 @@ final class AIConversationEngine {
             "SUGGESTED_REPLIES_PAGES_CREATED",
             "id=\(turnID) count=\(replyPages.count) replyRegionPages=\(replyRegionPages) glossOnPage0=\(replyRegionPages == 1 ? "yes" : "no") source=\(source.rawValue)"
         )
-        guard sequence >= highestDisplayedTurnSequence else {
+        let isCurrentAskAIAnswer = turn.isAskPersonalAIQuery && sequence > highestDisplayedAskAISequence
+        guard sequence >= highestDisplayedTurnSequence || isCurrentAskAIAnswer else {
             DiagnosticTrace.log("REPLIES_PRESENTATION", "turnSequence=\(sequence) source=\(source.rawValue) action=skipStale")
-            return
+            return false
         }
-        guard followLive else {
-            DiagnosticTrace.log("FOLLOW_LIVE_DISPLAY_SKIPPED", "stage=withReplies turnID=\(turnID)")
-            return
+        // A Personal AI answer the wearer explicitly asked for is shown as
+        // soon as it is ready — even while they browse history/replies — and
+        // the display returns to live, exactly what G2's double tap
+        // (`returnToLive`) used to be needed for. Ordinary turns keep the
+        // "never yank the display back while browsing" rule.
+        if !followLive {
+            guard isCurrentAskAIAnswer else {
+                DiagnosticTrace.log("FOLLOW_LIVE_DISPLAY_SKIPPED", "stage=withReplies turnID=\(turnID)")
+                return false
+            }
+            displayMode = .followLive
+            DiagnosticTrace.log("DISPLAY_MODE_CHANGED", "mode=followLive reason=askAIAnswer turnID=\(turnID)")
+        }
+        if turn.isAskPersonalAIQuery {
+            if sequence < highestDisplayedTurnSequence {
+                DiagnosticTrace.log("REPLIES_PRESENTATION", "turnSequence=\(sequence) source=\(source.rawValue) action=askAIAnswerOverNewerSpeech")
+            }
+            highestDisplayedAskAISequence = sequence
         }
         let replyDisplayStart = Date()
         do {
@@ -2575,6 +3853,14 @@ final class AIConversationEngine {
             let now = Date()
             DiagnosticTrace.log("SUGGESTED_REPLIES_AUTO_DISPLAY_DONE", "id=\(turnID)")
             DiagnosticTrace.log("REPLIES_PRESENTATION", "turnSequence=\(sequence) source=\(source.rawValue) action=displayImmediate")
+            #if DEBUG
+            // Multi-turn lifecycle forensic — see `G2_TURN_START`'s own
+            // comment. This is the one chokepoint every accepted reply
+            // set actually reaches `glassesTransport` through, so it is
+            // the definitive "what did G2 actually show, for which turn"
+            // marker — independent of whichever earlier stage produced it.
+            DiagnosticTrace.log("G2_PRESENTATION", "turnID=\(turnID) requestID=\(turnID) sourceTier=\(source.rawValue)")
+            #endif
             DiagnosticTrace.log(
                 "G2_REPLY_PAGES",
                 "pageCount=\(replyPages.count) replyRegionPages=\(replyRegionPages) glossPages=\(glossPages) published=yes source=\(source.rawValue)"
@@ -2588,10 +3874,12 @@ final class AIConversationEngine {
                 "LATENCY_TRACE",
                 "TOTAL_REPLIES_LATENCY_MS id=\(turnID) value=\(Int(now.timeIntervalSince(turnStartTime) * 1000))"
             )
+            return true
         } catch {
             sessionMetrics.displayFailureCount += 1
             DiagnosticTrace.log("LIVE_TRACE", "displayPages (suggested replies) failed: \(error)")
             DiagnosticTrace.log("SUGGESTED_REPLIES_DISPLAY_ERROR", "turnID=\(turnID) error=\(error)")
+            return false
         }
     }
 
@@ -2669,22 +3957,40 @@ final class AIConversationEngine {
             "REPLIES_REMOTE_ENRICH",
             "request turnID=\(turnID) mode=\(effectiveDisplayProfile.rawValue) currentTurnPresent=yes historyTurns=\(historyTurns.count) contextItems=\(context.contextItems.count)"
         )
+        #if DEBUG
+        // Multi-turn lifecycle forensic — see `G2_TURN_START`'s own
+        // comment. Schema-consistent with the local path's own
+        // `G2_GENERATION_REQUEST`/`G2_GENERATION_RESULT` markers.
+        DiagnosticTrace.log("G2_GENERATION_REQUEST", "turnID=\(turnID) requestID=\(turnID) tier=remote")
+        #endif
 
         let remoteReplies: [SuggestedReply]
         do {
             remoteReplies = try await remoteRepliesWithTimeout(for: turn, context: context, generator: generator)
+            #if DEBUG
+            DiagnosticTrace.log("G2_GENERATION_RESULT", "turnID=\(turnID) requestID=\(turnID) tier=remote accepted=yes reason=current")
+            #endif
         } catch is CancellationError {
             // Session teardown (the only source of cancellation here) — the
             // held entry is cleared wholesale by teardown; do not force a
             // local display into a session that is ending.
             DiagnosticTrace.log("REPLIES_REMOTE_ENRICH", "cancelled turnID=\(turnID)")
+            #if DEBUG
+            DiagnosticTrace.log("G2_GENERATION_RESULT", "turnID=\(turnID) requestID=\(turnID) tier=remote accepted=no reason=cancelled")
+            #endif
             return
         } catch is RemoteRepliesTimeoutError {
             DiagnosticTrace.log("REPLIES_REMOTE_ENRICH", "timeout turnID=\(turnID) budget=\(remoteRepliesTimeout)")
+            #if DEBUG
+            DiagnosticTrace.log("G2_GENERATION_RESULT", "turnID=\(turnID) requestID=\(turnID) tier=remote accepted=no reason=timeout")
+            #endif
             await remoteReplyEnrichmentConcluded(turnID: turnID, sequence: sequence, reason: "Timeout")
             return
         } catch {
             DiagnosticTrace.log("REPLIES_REMOTE_ENRICH", "failed turnID=\(turnID) reason=\(type(of: error))")
+            #if DEBUG
+            DiagnosticTrace.log("G2_GENERATION_RESULT", "turnID=\(turnID) requestID=\(turnID) tier=remote accepted=no reason=error(\(type(of: error)))")
+            #endif
             await remoteReplyEnrichmentConcluded(turnID: turnID, sequence: sequence, reason: "Failure")
             return
         }
@@ -2734,6 +4040,9 @@ final class AIConversationEngine {
             "REPLIES_REMOTE_ENRICH",
             "applied turnID=\(turnID) count=\(enrichedTurn.suggestedReplies.count) remoteMs=\(Int(now.timeIntervalSince(startedAt) * 1000)) sinceUtteranceMs=\(Int(now.timeIntervalSince(turnStartTime) * 1000))"
         )
+        #if DEBUG
+        DiagnosticTrace.log("G2_FINAL_REPLY", "turnID=\(turnID) winningTier=remote suggestionCount=\(enrichedTurn.suggestedReplies.count)")
+        #endif
 
         // Persist the improved replies to Glasses Chat history — best-effort,
         // never awaited, no network, same as the local phase.
@@ -2785,6 +4094,9 @@ final class AIConversationEngine {
             replyPresentationByTurn[turnID] = state
         }
         DiagnosticTrace.log("REPLIES_PRESENTATION", "turnSequence=\(sequence) source=local action=displayAfterRemote\(reason)")
+        #if DEBUG
+        DiagnosticTrace.log("G2_FINAL_REPLY", "turnID=\(turnID) winningTier=local suggestionCount=\(state.localTurn.suggestedReplies.count) reason=remote\(reason)")
+        #endif
         await presentReplyRegion(turnID: turnID)
     }
 

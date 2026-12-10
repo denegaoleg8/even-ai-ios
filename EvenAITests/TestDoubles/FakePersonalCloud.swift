@@ -78,7 +78,8 @@ struct PersonalCloudHarness {
             cloudService: includeCloudService ? cloudService : nil,
             environment: environment,
             keyStore: keyStore,
-            ownerBox: ownerBox
+            ownerBox: ownerBox,
+            recoveryKeyManager: RecoveryKeyManager(store: InMemoryRecoveryKeyStore())
         )
     }
 

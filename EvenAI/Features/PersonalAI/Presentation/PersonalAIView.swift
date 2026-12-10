@@ -1,20 +1,24 @@
 import SwiftUI
 
-/// Settings → Personal AI. The landing screen for Phase 1: a link into the
-/// Personal AI Chat and into the Memory Center, plus the global memory
-/// switch. Intentionally small — it adds nothing to the proven sidebar /
-/// root navigation.
+/// Settings → Personal AI. The landing screen for Memory / Memory & Cloud,
+/// plus the global memory switch.
+///
+/// **No link into Personal AI Chat here.** That used to exist (Phase 1) but
+/// created a second, simultaneously-reachable path to the exact same
+/// `PersonalAIChatView` the AI tab now hosts as its root (see
+/// `RootView.swift`) — both bound to the same shared `PersonalAIService`
+/// singleton, both firing `.task { await personalAI.open() }` on appear.
+/// Physical testing after the AI tab shipped showed this nested duplicate
+/// could leave a user stuck mid-conversation with no way back short of
+/// restarting the app. Personal AI Chat now has exactly one entry point —
+/// the AI tab — so that trap cannot exist. Memory and Memory & Cloud remain
+/// here unchanged; they were never duplicated.
 struct PersonalAIView: View {
     @Environment(PersonalAIService.self) private var personalAI
 
     var body: some View {
         List {
             Section {
-                NavigationLink {
-                    PersonalAIChatView()
-                } label: {
-                    Label("Personal AI Chat", systemImage: "brain.head.profile")
-                }
                 NavigationLink {
                     MemoryCenterView()
                 } label: {
@@ -23,7 +27,7 @@ struct PersonalAIView: View {
                 NavigationLink {
                     PersonalAIDataBackupView()
                 } label: {
-                    Label("Data & Backup", systemImage: "externaldrive.badge.icloud")
+                    Label("Memory & Cloud", systemImage: "externaldrive.badge.icloud")
                 }
             } footer: {
                 Text("Your Personal AI remembers useful things you tell it and connects new questions to relevant past context. Everything it remembers is visible and editable in Memory.")

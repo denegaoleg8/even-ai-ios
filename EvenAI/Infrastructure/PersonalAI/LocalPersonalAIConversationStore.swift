@@ -135,13 +135,13 @@ actor LocalPersonalAIConversationStore: PersonalAIConversationStore {
             .sorted { $0.timestamp < $1.timestamp }
     }
 
-    func append(_ message: PersonalAIChatMessage, conversationID: UUID) async {
+    func append(_ message: PersonalAIChatMessage, conversationID: UUID, makeCurrent: Bool) async {
         ensureLoaded()
         var stamped = message
         stamped.conversationID = conversationID
         stamped.ownerID = stamped.ownerID ?? ownerID
         document.messages.append(stamped)
-        document.currentConversationID = conversationID
+        if makeCurrent { document.currentConversationID = conversationID }
         touchConversation(conversationID, lastMessageAt: stamped.timestamp)
         persist()
     }
@@ -173,6 +173,13 @@ actor LocalPersonalAIConversationStore: PersonalAIConversationStore {
         ensureConversationRecord(id)
         persist()
         return id
+    }
+
+    func setCurrentConversation(_ id: UUID) async {
+        ensureLoaded()
+        document.currentConversationID = id
+        ensureConversationRecord(id)
+        persist()
     }
 
     // MARK: - Phase 2 API
@@ -267,10 +274,10 @@ actor InMemoryPersonalAIConversationStore: PersonalAIConversationStore {
     func loadConversation(id: UUID) async -> [PersonalAIChatMessage] {
         messages.filter { $0.conversationID == id && $0.deletedAt == nil }.sorted { $0.timestamp < $1.timestamp }
     }
-    func append(_ message: PersonalAIChatMessage, conversationID: UUID) async {
+    func append(_ message: PersonalAIChatMessage, conversationID: UUID, makeCurrent: Bool) async {
         var stamped = message; stamped.conversationID = conversationID
         messages.append(stamped)
-        current = conversationID
+        if makeCurrent { current = conversationID }
         ensureRecord(conversationID, lastMessageAt: stamped.timestamp)
     }
     func replaceConversation(id: UUID, messages newMessages: [PersonalAIChatMessage]) async {
@@ -284,6 +291,10 @@ actor InMemoryPersonalAIConversationStore: PersonalAIConversationStore {
     }
     func startNewConversation() async -> UUID {
         let id = UUID(); current = id; ensureRecord(id, lastMessageAt: nil); return id
+    }
+    func setCurrentConversation(_ id: UUID) async {
+        current = id
+        ensureRecord(id, lastMessageAt: nil)
     }
     func allConversations() async -> [PersonalAIConversation] { conversations }
     func allMessages() async -> [PersonalAIChatMessage] { messages }

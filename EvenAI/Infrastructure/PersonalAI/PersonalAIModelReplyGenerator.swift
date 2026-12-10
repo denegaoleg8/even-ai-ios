@@ -26,12 +26,15 @@ import Foundation
 /// already-rendered, already-token-budgeted block in
 /// `context.personalAIContext`. This type:
 ///
-/// - **requires that block.** If it is `nil`/empty — memory globally
-///   disabled, nothing relevant retrieved, or the enrichment build timed out
-///   — it throws `Failure.noPersonalization`, so no remote request is ever
-///   issued and `AIConversationEngine` keeps the immediate local replies.
-///   This is how `memoryEnabled == false` is honoured on the G2 remote path:
-///   the decorator returns no block, so this type never calls the provider.
+/// - **generation eligibility is independent of that block.** A rendered
+///   block, when present, is still forwarded (never required) — its
+///   ABSENCE (memory disabled, nothing relevant retrieved, enrichment
+///   timed out, or the decorator's ordinary-turn path not attaching one at
+///   all) no longer prevents an ordinary, non-personalized conversational
+///   request. Personal fact grounding and remote generation eligibility are
+///   two separate concerns; only the anti-fabrication instruction inside
+///   `instruction(for:recentTurns:mode:)` — unconditional, present in every
+///   request — governs whether a specific personal claim may appear.
 /// - **transmits only that rendered block** as `systemPromptText` — never raw
 ///   `MemoryRecord`s, people, or projects. It is the identical field
 ///   `RemotePersonalAIModelProvider` already forwards for Chat.
@@ -45,7 +48,11 @@ import Foundation
 struct PersonalAIModelReplyGenerator: SuggestedReplyGenerating {
 
     enum Failure: Error, Equatable {
-        /// No usable Personal AI context block — do not call the provider.
+        /// Retained for source/binary compatibility with any external
+        /// caller that still matches on it, but nothing in this type
+        /// throws it anymore — an absent/empty personalization block no
+        /// longer blocks generation (see this type's own doc comment on
+        /// "generation eligibility").
         case noPersonalization
         /// The provider answered, but not with a parseable short-reply list.
         case unusableModelOutput
@@ -95,17 +102,32 @@ struct PersonalAIModelReplyGenerator: SuggestedReplyGenerating {
     func generateReplies(for turn: ConversationTurn, context: SuggestedReplyContext) async throws -> [SuggestedReply] {
         try Task.checkCancellation()
 
-        guard let block = context.personalAIContext?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !block.isEmpty
-        else {
-            // Memory disabled / nothing to personalise with / enrichment
-            // timed out. Never issue a remote request in this state.
-            throw Failure.noPersonalization
-        }
+        // GENERATION ELIGIBILITY vs. PERSONAL FACT GROUNDING — two distinct
+        // concepts this type used to conflate. A rendered personalization
+        // block, when present, is still forwarded as the private notes in
+        // the system message and still lets a reply's CONTENT draw on a
+        // genuinely relevant fact (see `instruction`'s own doc comment). Its
+        // ABSENCE no longer blocks ordinary conversational generation —
+        // remote AI is allowed to draft a natural, generic reply from just
+        // the current utterance + recent context, same as it always could
+        // when personalization WAS present but irrelevant to the question.
+        // Anti-fabrication is enforced by `instruction`'s own unconditional
+        // prompt language ("never state a specific personal fact... unless
+        // it's in the private notes above or something they just said"),
+        // which does not depend on whether a block exists — an empty
+        // personalContext simply means there is nothing in "the private
+        // notes" to draw from, so that rule alone already forbids inventing
+        // one. `Failure.noPersonalization` is kept (not removed) for a
+        // caller that still wants to distinguish the two cases, but nothing
+        // in this type throws it anymore.
+        let block = context.personalAIContext?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let personalContext = (block?.isEmpty == false)
+            ? Self.personalContext(fromRenderedBlock: block!)
+            : PersonalAIContext.empty
 
         let currentMode = mode()
         let request = PersonalAIGenerationRequest(
-            personalContext: Self.personalContext(fromRenderedBlock: block),
+            personalContext: personalContext,
             messages: [],
             userMessage: Self.instruction(for: turn, recentTurns: context.recentTurns, mode: currentMode),
             maxOutputTokens: Self.maxOutputTokens
@@ -154,11 +176,27 @@ struct PersonalAIModelReplyGenerator: SuggestedReplyGenerating {
     /// - earlier turns are labelled *background only*, to be used solely for
     ///   back-reference resolution — with an explicit "follow the new subject"
     ///   rule;
-    /// - the private notes about the user are scoped to *wording only*, never
-    ///   "which topic to reply about";
+    /// - the private notes about the user may supply a reply's actual
+    ///   CONTENT (not just wording) when what was just said genuinely asks
+    ///   about something the notes cover — see `PersonalAIReplyContextRenderer
+    ///   .replyBlock`'s own doc comment for why this is safe: `MemoryRetriever`'s
+    ///   admission gate already limits what reaches here to topically-relevant
+    ///   memory, so this instruction only has to say "use it when relevant,
+    ///   ignore it otherwise," never "decide relevance yourself";
     /// - there is **no worked example** (an earlier version's example was
     ///   itself about "move the meeting to Friday" and biased every request
     ///   toward exactly that topic).
+    ///
+    /// **Truthfulness (physical regression: fabricated "I love latte."/"I
+    /// love reading books." when nothing supported either).** "If the notes
+    /// don't relate to what was just said, ignore them completely" stops the
+    /// WRONG memory from leaking in, but said nothing about what to do next
+    /// — and "answer what they JUST said, never generic filler" alone
+    /// pressures a capable model toward inventing a plausible-sounding
+    /// personal claim rather than staying honestly general. The explicit
+    /// rule below closes that gap generally (no topic list): a specific
+    /// personal claim is fine when grounded in the notes or in what was
+    /// just said, never when it isn't.
     static func instruction(for turn: ConversationTurn, recentTurns: [ConversationTurn], mode: Mode) -> String {
         let sourceLabel = turn.detectedLanguage ?? "the source language"
         let languageNote = turn.detectedLanguage.map { "the same language as that phrase (\($0))" }
@@ -187,7 +225,8 @@ struct PersonalAIModelReplyGenerator: SuggestedReplyGenerating {
         Choosing the replies:
         - Answer what they JUST said. If the subject has changed, follow the NEW subject — do NOT keep replying about an earlier topic.
         - Use the earlier lines only when the latest line points back to them (e.g. "What time?" refers to a time just discussed). Otherwise ignore them entirely.
-        - The private notes about me (in the system message) are ONLY for wording a reply so it sounds like me — never for deciding WHICH topic I am replying about.
+        - The private notes about me (in the system message): if what they JUST said is genuinely asking about something the notes cover, use that specific fact as the actual content of my reply. If the notes don't relate to what was just said, ignore them completely.
+        - Never state a specific personal fact about me — a favorite, a hobby, an opinion, a possession, what I'm doing right now, anything like that — unless it's either in the private notes above or something they just said. If I don't actually know it, keep the reply general and honest instead of inventing one. This applies even to something that SOUNDS like a safe, generic guess — "I usually just read and relax" or "I like watching movies and exercising" are STILL invented specific claims about me if nothing above actually says so, not acceptable filler.
         """)
         lines.append("")
 

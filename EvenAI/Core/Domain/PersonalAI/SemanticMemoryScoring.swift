@@ -28,9 +28,15 @@ protocol SemanticMemoryScoring: Sendable {
     /// means "no vector available" — the caller must fall back to lexical
     /// for that entry, never treat it as a zero-relevance signal.
     func embed(_ texts: [String]) async throws -> [[Float]]
+
+    /// Loads whatever `embed` needs (model weights, tokenizer) ahead of the
+    /// first real call. Idempotent; a no-op for scorers with nothing to load.
+    func prepare() async throws
 }
 
 extension SemanticMemoryScoring {
+    func prepare() async throws {}
+
     /// Whether this scorer actually contributes a semantic signal. The
     /// inert scorer answers `false`, and every consumer short-circuits to
     /// the lexical path on `false`.

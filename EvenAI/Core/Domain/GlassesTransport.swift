@@ -19,6 +19,16 @@ enum GlassesNavigationEvent: Sendable, Equatable {
     /// the live page, regardless of how many pages away the user
     /// currently is.
     case returnToLiveRequested
+    /// The user single-tapped — arms exactly ONE "Ask Personal AI" turn.
+    /// G2's `single_tap` gesture (confirmed against the vendored SDK's
+    /// `OsEventType.click` → `"single_tap"`) is parsed by the SDK but was
+    /// unused anywhere in this app before this case existed. Distinct from
+    /// `returnToLiveRequested` (`"double_tap"`) and page-navigation swipes
+    /// at the SDK's own event-name level — there is no ambiguity to
+    /// resolve here. This transport doesn't know what "Ask Personal AI"
+    /// means; it only reports that the gesture happened, exactly like
+    /// `returnToLiveRequested`'s own doc comment describes.
+    case askPersonalAIRequested
 }
 
 /// Abstraction over the glasses BLE transport. `MentraGlassesTransport` is the

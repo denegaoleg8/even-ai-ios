@@ -355,9 +355,20 @@ struct G2RemoteReplyEnrichmentEngineTests {
 
     // MARK: - memoryEnabled == false
 
-    @Test("memory disabled → the decorator yields no block → PersonalAIModelReplyGenerator issues NO remote request; local replies stay")
-    func memoryDisabledIssuesNoRemoteRequest() async throws {
-        let fakeProvider = FakePersonalAIModelProvider(reply: "x ||| х", provider: .cloud)
+    // Architectural correction (this task's read-only-audit-then-fix): a
+    // missing/disabled-memory personalization block used to mean "never
+    // call the remote provider at all". The audit found no security,
+    // privacy, or anti-fabrication requirement behind that coupling — see
+    // `PersonalAIModelReplyGenerator`'s own doc comment on "generation
+    // eligibility" vs. "personal fact grounding". Separately (unchanged,
+    // from the earlier RECOVERY task), `PersonalAIContextEnrichingSuggested
+    // ReplyGenerator`'s ordinary-turn path never even consults
+    // `contextBuilder` — so `memoryEnabled` has no bearing on an ordinary
+    // G2 turn either way today: this test now proves the intended,
+    // resulting behavior directly, rather than the old refusal.
+    @Test("memory disabled has no effect on ordinary G2 remote generation — the provider IS still called, producing a plain, ungrounded reply, never a refusal")
+    func memoryDisabledDoesNotBlockOrdinaryRemoteGeneration() async throws {
+        let fakeProvider = FakePersonalAIModelProvider(reply: "Not much really. ||| Та нічого особливого.", provider: .cloud)
         let remote = PersonalAIContextEnrichingSuggestedReplyGenerator(
             base: PersonalAIModelReplyGenerator(provider: fakeProvider, mode: { .conversation }),
             contextBuilder: ScriptedContextBuilder(result: ScriptedContextBuilder.memoryDisabled),
@@ -367,14 +378,22 @@ struct G2RemoteReplyEnrichmentEngineTests {
         let (svc, _, store) = engine(finals: ["Guten Tag"], localReplies: local("stable local"), remote: remote)
 
         await svc.start()
-        #expect(await eventually { self.replyText(store, "Guten Tag") == "stable local" })
+        #expect(await eventually { self.replyText(store, "Guten Tag") == "Not much really." })
         await settle()
 
-        #expect(await fakeProvider.requests.isEmpty)   // provider (hence proxy/OpenAI) never called
-        #expect(replyText(store, "Guten Tag") == "stable local")
+        #expect(await !fakeProvider.requests.isEmpty)   // ordinary generation is allowed even with memory disabled
+        #expect(await fakeProvider.lastRequest?.personalContext.systemPromptText.isEmpty == true) // nothing personal was sent
+        #expect(replyText(store, "Guten Tag") == "Not much really.")
     }
 
-    @Test("with relevant memory the SAME path DOES call the provider, sending only the rendered block")
+    // RECOVERY: this asserts ordinary-turn ambient enrichment actually
+    // reaches the provider — the exact behavior intentionally disabled
+    // after repeated physical acceptance failure (see
+    // `PersonalAIContextEnrichingSuggestedReplyGenerator.generateReplies`'s
+    // own "RECOVERY" comment). Every other test in this suite (grace
+    // window, stale-turn, page budget, memory-disabled) is unaffected and
+    // still passes.
+    @Test("with relevant memory the SAME path DOES call the provider, sending only the rendered block", .disabled("ordinary-turn ambient enrichment disabled pending V2 PersonalAIKnowledgeAdapter — see PersonalAIContextEnrichingSuggestedReplyGenerator's RECOVERY comment"))
     func memoryPresentCallsProviderWithRenderedBlockOnly() async throws {
         let fakeProvider = FakePersonalAIModelProvider(reply: "Guten Tag! ||| Добрий день!", provider: .cloud)
         let remote = PersonalAIContextEnrichingSuggestedReplyGenerator(
@@ -477,6 +496,63 @@ struct G2RemoteReplyEnrichmentEngineTests {
         } else {
             #expect(EvenAIApp.remoteG2ReplyGenerator() == nil)
         }
+    }
+
+    /// **Physical regression**: normal G2 Conversation's REAL production
+    /// wiring (`EvenAIApp.init()`) once hardcoded `remoteReplyGenerator: nil`
+    /// unconditionally — a stronger cut than the launch-argument-gated
+    /// design (`PersonalAIRemoteDevFlag.isEnabled`) already provides on its
+    /// own, and not reachable/testable through `PersonalAIRemoteDevFlag
+    /// .isEnabled` at runtime (it reads this PROCESS's own launch
+    /// arguments, which a unit test cannot override to prove the composition
+    /// root itself is correct). A source-scan is the same technique this
+    /// suite already uses for a config value that can't be exercised live
+    /// (see `PersonalAIG2ReplyEnrichmentContextTests.configIsCentral`) —
+    /// proves the composition root NAMES the real, flag-gated constructor
+    /// again, not a value this test can fabricate by construction.
+    @Test("EvenAIApp's normal G2 Conversation composition wires the real, flag-gated remote generator — not a hardcoded nil")
+    func productionCompositionWiresRemoteGenerator() throws {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+        let source = try String(contentsOf: root.appendingPathComponent("EvenAI/App/EvenAIApp.swift"), encoding: .utf8)
+        #expect(source.contains("remoteReplyGenerator: Self.remoteG2ReplyGenerator(cache: g2PersonalAIContextCache)"),
+                "EvenAIApp.init() no longer wires the flag-gated remote G2 reply generator")
+        #expect(!source.contains("remoteReplyGenerator: nil"),
+                "EvenAIApp.init() still hardcodes remoteReplyGenerator to nil, overriding PersonalAIRemoteDevFlag entirely")
+    }
+
+    /// **Superseded by the read-only-audit-then-fix task**: the boundary
+    /// this test originally proved ("an ordinary turn never reaches the
+    /// remote provider at all, even when wired") was itself the defect —
+    /// the audit found no security/privacy/anti-fabrication requirement
+    /// behind `PersonalAIModelReplyGenerator`'s old "no block → refuse"
+    /// contract (see that type's own doc comment). GENERATION ELIGIBILITY
+    /// is now decoupled from PERSONAL FACT GROUNDING: an ordinary turn,
+    /// with no personalization block, now DOES reach the provider and
+    /// produces a plain, ungrounded conversational reply — proven directly
+    /// through the same real decorator composition this test always used
+    /// (`InMemoryPersonalMemoryStore`, no seeded facts, nothing personal
+    /// anywhere in the request). Anti-fabrication protection is unchanged
+    /// and unconditional — see `PersonalAIModelReplyGeneratorTests
+    /// .antiFabricationInstructionPresentEvenWithoutBlock`.
+    @Test("with the remote generator wired, an ORDINARY turn with no personal knowledge now reaches the provider and gets a generic, ungrounded conversational reply")
+    func wiredRemoteNowServesOrdinaryTurnWithoutPersonalization() async throws {
+        let fakeProvider = FakePersonalAIModelProvider(reply: "Pretty good, thanks. ||| Непогано, дякую.", provider: .cloud)
+        let remote = PersonalAIContextEnrichingSuggestedReplyGenerator(
+            base: PersonalAIModelReplyGenerator(provider: fakeProvider, mode: { .conversation }),
+            contextBuilder: DefaultPersonalAIContextBuilder(store: InMemoryPersonalMemoryStore()),
+            ownerID: { "owner-A" },
+            conversationProfile: { .conversation }
+        )
+        let (svc, _, store) = engine(finals: ["Guten Tag"], localReplies: local("stable local"), remote: remote)
+
+        await svc.start()
+        #expect(await eventually { self.replyText(store, "Guten Tag") == "Pretty good, thanks." })
+        await settle()
+
+        #expect(await !fakeProvider.requests.isEmpty, "the remote provider was never called for an ordinary turn — generation eligibility is still coupled to personalization")
+        #expect(await fakeProvider.lastRequest?.personalContext.systemPromptText.isEmpty == true, "no personal notes existed, yet something was sent as personalContext")
+        #expect(replyText(store, "Guten Tag") == "Pretty good, thanks.")
     }
 }
 

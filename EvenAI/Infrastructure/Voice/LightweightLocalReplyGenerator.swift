@@ -30,11 +30,90 @@ struct LightweightLocalReplyGenerator: SuggestedReplyGenerating {
         guard !text.isEmpty else { return [] }
         let language = Self.resolveLanguage(turn.detectedLanguage)
         let intent = Self.classifyIntent(text, language: language)
-        return Self.templates(for: intent, language: language)
+        var templates = Self.templates(for: intent, language: language)
+        #if DEBUG
+        // Multi-turn lifecycle diagnostic — content-free (turn identity
+        // only; the classified intent bucket is already logged, content-free,
+        // by `G2_FALLBACK` below), schema-consistent with
+        // `AIConversationEngine`'s own `G2_GENERATION_REQUEST` marker.
+        DiagnosticTrace.log("G2_GENERATION_REQUEST", "turnID=\(turn.id) requestID=\(turn.id) tier=lightweight")
+        #endif
+
+        // Physical G2 regression: this rule-based tier is the one ACTUALLY
+        // active on real hardware without Apple Intelligence — see this
+        // type's own doc comment — yet it has no NLU, so it could not read
+        // `context.personalAIContext` (free prose for a language model)
+        // and every suggested reply stayed generic even when retrieval had
+        // already found a relevant fact. `personalAIRelevantFact` is the
+        // structured companion built for exactly this tier (see its own
+        // doc comment on `SuggestedReplyContext`) — already filtered to
+        // "connects to THIS turn," never unrelated memory dumped in.
+        //
+        // Grounding is deliberately narrow: only a possessive-copula fact
+        // ("my X is/— Y") has an isolable VALUE a template engine can drop
+        // into a short reply without inventing grammar; a verb-based fact
+        // ("I prefer async updates over quick calls.") has none, and
+        // `copulaValue` returns `nil` for it — this tier then falls back
+        // to its ordinary generic templates unchanged, exactly as before
+        // this fix. No topic list: this generalizes to any stored value,
+        // never just coffee/hobby.
+        // TEMPORARY runtime-forensic trace (physical G2 memory-grounding
+        // investigation) — logged UNCONDITIONALLY (not just on success), so
+        // "this tier ran with no memory at all" and "this tier ran WITH
+        // memory but its value couldn't be isolated" are both visible from
+        // a physical run, not just the success case. Content-free: category
+        // + a one-way hash only, never the memory text.
+        let hadFact = context.personalAIRelevantFact != nil
+        // Three extractable shapes, tried in order — "my X is/— Y" (a
+        // possessive-copula fact: coffee, hobby, most preferences), "I
+        // have <temporal marker> <event>" (a temporal-event fact: a
+        // conference, a meeting), and a project-marker statement ("I'm
+        // working on X" / "я працюю над X") — all three reuse existing,
+        // general, no-topic-list extractors; none is new grounding logic,
+        // just another recognizable shape already produced by extraction.
+        let extractedValue = context.personalAIRelevantFact.flatMap {
+            HeuristicMemoryExtractor.copulaValue(in: $0.canonicalContent)
+                ?? HeuristicMemoryExtractor.temporalEventValue(in: $0.canonicalContent)
+                ?? HeuristicMemoryExtractor.projectValue(in: $0.canonicalContent)
+        }
+        #if DEBUG
+        DiagnosticTrace.log(
+            "G2_GENERATOR_MEMORY",
+            "tier=lightweight winningTierReceivedMemory=\(hadFact ? "yes" : "no") "
+                + "category=\(context.personalAIRelevantFact?.category.rawValue ?? "none") "
+                + "valueExtracted=\(extractedValue != nil ? "yes" : "no") turnID=\(turn.id)"
+        )
+        #endif
+        if let value = extractedValue {
+            let grounded = value.prefix(1).uppercased() + value.dropFirst() + "."
+            templates.insert(ReplyTemplate(source: grounded, ukrainian: grounded), at: 0)
+            #if DEBUG
+            DiagnosticTrace.log("G2_REPLY_RESULT", "replyCount=\(templates.count) memoryEnriched=true source=local turnID=\(turn.id)")
+            #endif
+        }
+
+        let result = templates
             .enumerated()
             .map { index, template in
                 SuggestedReply(originalLanguageText: template.source, ukrainianText: template.ukrainian, ordering: index)
             }
+        #if DEBUG
+        // Physical G2 trace — this is the deterministic, generic-template
+        // fallback tier (no memory, no model, unless the memory-grounded
+        // reply above was inserted). `detectedLanguage` (as the turn
+        // arrived) vs `resolvedLanguage` (what this type actually
+        // classified against — only en/de/pl exist here, see
+        // `resolveLanguage`'s own doc comment) side by side is the key
+        // signal for whether a mismatch is producing the wrong template
+        // set. `intent` is a structural category label, never content.
+        DiagnosticTrace.log(
+            "G2_FALLBACK",
+            "producedReply=true turnID=\(turn.id) intent=\(intent) detectedLanguage=\(turn.detectedLanguage ?? "nil") resolvedLanguage=\(language)"
+        )
+        DiagnosticTrace.log("G2_GENERATED_RESULT", "tier=lightweight suggestionCount=\(result.count) groundedInSelectedMemory=\(extractedValue != nil ? "yes" : "no") turnID=\(turn.id)")
+        DiagnosticTrace.log("G2_GENERATION_RESULT", "turnID=\(turn.id) requestID=\(turn.id) tier=lightweight accepted=yes reason=current")
+        #endif
+        return result
     }
 
     // MARK: - Language resolution

@@ -50,8 +50,40 @@ actor LocalPersonalMemoryStore: PersonalMemoryStore {
     private func ensureLoaded() {
         guard !loaded else { return }
         loaded = true
+        // DIAGNOSTIC FIX (production runtime investigation: physical log
+        // showed `retrieved=0/0` for a NEW AI Chat session — zero
+        // RETRIEVABLE records total, not merely zero relevant ones —
+        // meaning whatever this session's store held at read time was
+        // already empty). `fileStore.read(from:)`'s own contract returns
+        // `nil` ONLY when the file does not exist yet (`DocumentFileStoring
+        // .read`'s own doc comment); any OTHER failure — for
+        // `EncryptedDocumentFile` specifically, a Keychain key that could
+        // not be fetched, or ciphertext that fails to authenticate/decrypt
+        // — THROWS instead. The line below used to catch BOTH cases
+        // identically (`bytes = nil`), making "no memory has ever been
+        // saved yet" and "memory WAS saved but this session could not
+        // decrypt it" completely indistinguishable — including from every
+        // diagnostic this app has, since neither case logged anything
+        // beyond `"load failed: document unreadable"` (only reachable for
+        // a THIRD case, undecodable JSON, never this one at all). This
+        // does not change what happens next — a document that can't be
+        // read still starts empty either way, exactly as before; it only
+        // makes the previously-invisible "file exists but this session
+        // could not open it" case observable, content-free (existence and
+        // size only, never plaintext, never any key material).
+        let fileExists = FileManager.default.fileExists(atPath: fileURL.path)
         let bytes: Data?
-        do { bytes = try fileStore.read(from: fileURL) } catch { bytes = nil }
+        do {
+            bytes = try fileStore.read(from: fileURL)
+        } catch {
+            bytes = nil
+            if fileExists {
+                DiagnosticTrace.log(
+                    "PERSONAL_AI_MEMORY",
+                    "load failed: an EXISTING memory file could not be read/decrypted this session (reason=\(type(of: error))) — starting empty; this is NOT the same as no memory ever having been saved"
+                )
+            }
+        }
         guard let bytes else { return }
         guard let decoded = try? JSONDecoder.personalAI.decode(PersonalMemoryDocument.self, from: bytes) else {
             DiagnosticTrace.log("PERSONAL_AI_MEMORY", "load failed: document unreadable, starting empty")
@@ -61,6 +93,15 @@ actor LocalPersonalMemoryStore: PersonalMemoryStore {
             DiagnosticTrace.log("PERSONAL_AI_MEMORY", "document schemaVersion=\(decoded.schemaVersion) is newer than supported=\(PersonalMemoryDocument.currentSchemaVersion)")
         }
         document = decoded
+        #if DEBUG
+        // Content-free: existence + count only. Answers directly, from a
+        // real device run, whether a NEW session's store actually loaded
+        // the records a PRIOR session wrote — the exact checkpoint the
+        // physical `retrieved=0/0` report needs to localize the loss to
+        // "extraction never wrote it" vs "a later session failed to load
+        // what was written."
+        DiagnosticTrace.log("PERSONAL_AI_MEMORY_LOAD", "loadedRecordCount=\(document.records.count) activeCount=\(document.records.filter { $0.status == .active }.count)")
+        #endif
     }
 
     private func persist() {
@@ -68,6 +109,9 @@ actor LocalPersonalMemoryStore: PersonalMemoryStore {
         guard let data = try? JSONEncoder.personalAI.encode(document) else { return }
         do {
             try fileStore.write(data, to: fileURL)
+            #if DEBUG
+            DiagnosticTrace.log("PERSONAL_AI_MEMORY_PERSIST", "ok recordCount=\(document.records.count) activeCount=\(document.records.filter { $0.status == .active }.count) bytes=\(data.count)")
+            #endif
         } catch {
             DiagnosticTrace.log("PERSONAL_AI_MEMORY", "persist failed: \(type(of: error))")
         }

@@ -1,4 +1,5 @@
 import Foundation
+import OSLog
 import FoundationModels
 
 /// The Foundation Models tier of the Personal AI provider router — Apple
@@ -21,6 +22,30 @@ struct OnDevicePersonalAIModelProvider: PersonalAIModelProviding {
     init(onDeviceOverride: (any PersonalAIModelProviding)? = nil) {
         self.onDeviceOverride = onDeviceOverride
     }
+
+    /// The session instructions — `static` so tests can pin the memory
+    /// discipline they state.
+    static let instructions = """
+        You are the user's persistent Personal AI. You have long-term memory of who they \
+        are and what they're working on. Use it naturally: connect their message to \
+        relevant context, draw useful implications, and ask a genuinely useful follow-up \
+        when it helps. Do not narrate that you are using memory. Never reply with an empty \
+        acknowledgement ("thanks for sharing", "that's interesting", "I'm here if you \
+        need anything") when you have something substantive to say. Follow every standing \
+        instruction and the stated response style. \
+        When the user asks a direct question about themselves — their name, where they \
+        live, what they do — and the context lists it as a known fact, answer plainly and \
+        directly from that fact; do not deflect, greet, or ask for information you already \
+        have. \
+        Everything you know about the user comes ONLY from the context above (known facts, \
+        remembered notes, and excerpts of what they said in earlier conversations). When \
+        they ask about themselves, their projects, plans, decisions or earlier conversations, \
+        answer from that context and combine the relevant pieces; prefer the most recent \
+        statement when two disagree. If the context does not contain the answer, say plainly \
+        that you don't have that in memory yet — never guess, and never present general \
+        knowledge as something they told you. Questions that are not about the user should \
+        be answered normally.
+        """
 
     func generate(_ request: PersonalAIGenerationRequest) async throws -> PersonalAIGenerationResult {
         if let onDeviceOverride {
@@ -70,11 +95,13 @@ struct OnDevicePersonalAIModelProvider: PersonalAIModelProviding {
                 "PERSONAL_AI_FM_PROVIDER",
                 "provider=onDeviceFoundationModel failureStage=availabilityCheck availability=\(availability) underlyingErrorType=\(type(of: error)) mappedError=\(mapped)"
             )
+            AppLogger.personalAI.notice("PERSONAL_AI_FM_PROVIDER failureStage=availabilityCheck availability=\(availability, privacy: .public)")
         } else {
             DiagnosticTrace.log(
                 "PERSONAL_AI_FM_PROVIDER",
                 "provider=onDeviceFoundationModel failureStage=sessionRespond availability=\(availability) underlyingErrorType=\(type(of: error)) mappedError=none"
             )
+            AppLogger.personalAI.notice("PERSONAL_AI_FM_PROVIDER failureStage=sessionRespond availability=\(availability, privacy: .public) errorType=\(String(describing: type(of: error)), privacy: .public)")
         }
     }
 }
@@ -99,20 +126,7 @@ struct FoundationModelsPersonalAIProvider: PersonalAIModelProviding {
             throw PersonalAIError.modelUnavailable(reason: "the on-device model isn't available")
         }
 
-        let instructions = """
-            You are the user's persistent Personal AI. You have long-term memory of who they \
-            are and what they're working on. Use it naturally: connect their message to \
-            relevant context, draw useful implications, and ask a genuinely useful follow-up \
-            when it helps. Do not narrate that you are using memory. Never reply with an empty \
-            acknowledgement ("thanks for sharing", "that's interesting", "I'm here if you \
-            need anything") when you have something substantive to say. Follow every standing \
-            instruction and the stated response style. \
-            When the user asks a direct question about themselves — their name, where they \
-            live, what they do — and the context lists it as a known fact, answer plainly and \
-            directly from that fact; do not deflect, greet, or ask for information you already \
-            have.
-            """
-        let session = LanguageModelSession(instructions: instructions)
+        let session = LanguageModelSession(instructions: OnDevicePersonalAIModelProvider.instructions)
 
         var prompt = ""
         if !request.personalContext.systemPromptText.isEmpty {
@@ -125,6 +139,9 @@ struct FoundationModelsPersonalAIProvider: PersonalAIModelProviding {
                 prompt += "\(m.role == .user ? "User" : "You"): \(m.text)\n"
             }
             prompt += "\n"
+        }
+        if !request.statedPersonalFactsNote.isEmpty {
+            prompt += request.statedPersonalFactsNote + "\n\n"
         }
         prompt += "User: \(request.userMessage)\nYou:"
 

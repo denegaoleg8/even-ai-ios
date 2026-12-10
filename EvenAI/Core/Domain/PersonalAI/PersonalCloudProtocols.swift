@@ -35,6 +35,25 @@ protocol BackupStore: Sendable {
     func listBackups(ownerID: String) async throws -> [BackupHandle]
     func getBackup(_ handle: BackupHandle, ownerID: String) async throws -> Data
     func deleteBackup(_ handle: BackupHandle, ownerID: String) async throws
+    /// Remove **every** backup this store holds for `ownerID` — the
+    /// "Delete cloud backup" action. Best-effort and idempotent: an already
+    /// empty owner is a no-op success. **Never touches local Personal AI
+    /// source data** — it only removes disaster-recovery copies from this
+    /// object store. A conformer that keeps a per-owner index removes that
+    /// too (it overrides the default below).
+    func deleteAllBackups(ownerID: String) async throws
+}
+
+extension BackupStore {
+    /// Default: enumerate via `listBackups` and delete each handle. A store
+    /// that keeps its own owner index / catalog overrides this to also clear
+    /// the index.
+    func deleteAllBackups(ownerID: String) async throws {
+        let handles = (try? await listBackups(ownerID: ownerID)) ?? []
+        for handle in handles {
+            try? await deleteBackup(handle, ownerID: ownerID)
+        }
+    }
 }
 
 struct BackupHandle: Codable, Hashable, Sendable {

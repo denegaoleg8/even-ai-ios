@@ -1,0 +1,60 @@
+{
+ "model_id": "intfloat/multilingual-e5-small",
+ "model_revision": "614241f622f53c4eeff9890bdc4f31cfecc418b3",
+ "license": "MIT",
+ "source_sha256": {
+  "model.safetensors": "1a55775f53449dac10a2bcbc312469fac40b96d53198c407081a831f81c98477",
+  "tokenizer.json": "0b44a9d7b51c3c62626640cda0e2c2f70fdacdc25bbbd68038369d14ebdf4c39",
+  "config.json": "69137736cab8b8903a07fe8afaafdda25aac55415a12a55d1bffa9f581abf959"
+ },
+ "trim_version": "e5s-uk-en-de-pl-v1",
+ "parameters": {
+  "selection": "build_selection.py — pieces used by the original tokenizer on uk / en+de+pl text, all single letters of those alphabets, digits/punctuation",
+  "selection_stats": {
+   "corpus_strings": {
+    "uk": 1104201,
+    "en": 2459631,
+    "de": 2271200,
+    "pl": 2280000
+   },
+   "english_dictionary_words": 235976,
+   "min_latin_usage": 2,
+   "kept": {
+    "total": 51109,
+    "cyrillic_used_by_ukrainian": 11100,
+    "latin_used_by_en_de_pl": 36980,
+    "digits_punctuation": 3025
+   }
+  },
+  "special_ids": [
+   0,
+   1,
+   2,
+   3
+  ],
+  "quantization": "linear_symmetric int8 per-channel, FLOAT16 compute",
+  "minimum_deployment_target": "iOS18",
+  "pooling": "masked mean + L2 in graph",
+  "prefixes": {
+   "query": "query: ",
+   "passage": "passage: "
+  }
+ },
+ "vocab_size": {
+  "original": 250002,
+  "trimmed": 51109
+ },
+ "sizes_bytes": {
+  "mlpackage": 41524419,
+  "mlmodelc": 41540416,
+  "weight.bin": 41384768,
+  "model.mlmodel": 139034,
+  "vocab.json": 1627100
+ },
+ "asset_sha256": {
+  "Manifest.json": "32427dc38775b9ed038b7fdc26dab6b9b1e338cc6967ac3713d38c616221b8d5",
+  "model.mlmodel": "8535ae5e66d899be6688b0e2354b5bdce8fe20017e3958752ba4d7c8b3c312ed",
+  "vocab.json": "0fab1c62f4fe7fb4b5f0e1393142151b1bb46b6a83fdeacd646946cf9aea8297",
+  "weight.bin": "e0792a7f70994eab662df2fe942ba1a2d7ae7a35f8b6bafbfb6866d07102ca3c"
+ }
+}

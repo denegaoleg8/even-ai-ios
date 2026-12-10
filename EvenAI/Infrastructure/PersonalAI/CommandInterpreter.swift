@@ -277,6 +277,10 @@ struct CommandInterpreter: Sendable {
         if peopleMarkers.contains(where: l.contains) { return .people }
         if projectMarkers.contains(where: l.contains) { return .projects }
         if profileMarkers.contains(where: l.contains) { return .profile }
+        // Name-family self-facts ("my full name is …", "моє прізвище —",
+        // "mein vorname ist …") — a profile fact even though they don't
+        // contain the bare "my name is" marker.
+        if ProfileQuestionDetector.statementCarriesProfileFact(content) { return .profile }
         if prefMarkers.contains(where: l.contains) { return .preferences }
         return .knowledge
     }

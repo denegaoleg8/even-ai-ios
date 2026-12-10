@@ -18,6 +18,8 @@ struct AIConversationView: View {
     @Environment(AIConversationEngine.self) private var liveTranslation
     @Environment(AppState.self) private var appState
     @State private var isAdvancedExpanded = false
+    /// Asks before "Start Live Translation" pauses a listening Personal AI.
+    @State private var isConfirmingLiveTranslationStart = false
 
     var body: some View {
         VStack(spacing: AppMetrics.Spacing.lg) {
@@ -36,6 +38,7 @@ struct AIConversationView: View {
             labeledPicker(title: "Profile") { conversationProfilePicker }
             labeledPicker(title: "Language") { sourceLanguagePicker }
             labeledPicker(title: "Audio") { audioSourcePicker }
+            labeledPicker(title: "Personal AI — listens automatically on G2") { personalAILanguagePicker }
 
             if !liveTranslation.followLive {
                 returnToLiveIndicator
@@ -77,37 +80,59 @@ struct AIConversationView: View {
 
             PrimaryButton(
                 buttonTitle,
-                systemImage: liveTranslation.state == .listening ? "stop.circle" : "play.circle"
+                systemImage: isLiveTranslationRunning ? "stop.circle" : "play.circle"
             ) {
-                Task {
-                    if liveTranslation.state == .listening {
-                        await liveTranslation.stop()
-                    } else {
-                        // This screen is only reachable by pushing through
-                        // Settings' own `.sheet`. `AIConversationEngine`'s
-                        // one app-level `TranslationSession` is hosted on
-                        // `RootView` (see its doc comment); the FIRST time
-                        // the on-device Translation framework needs to show
-                        // its own system UI (e.g. a language-resource
-                        // download prompt) for a given phrase, it has to
-                        // present on top of RootView — which it cannot do
-                        // while Settings' sheet is still covering it
-                        // ("Currently, only presenting a single sheet is
-                        // supported"), so that translation call hangs
-                        // forever waiting for an interaction the user can
-                        // never make. Dismissing Settings here costs
-                        // nothing — AI Conversation is explicitly designed
-                        // to keep running once you leave this screen.
-                        appState.isSettingsPresented = false
-                        await liveTranslation.start()
-                    }
+                // Physical-log diagnostic: the ONLY caller of
+                // `AIConversationEngine.start()`/`stop()` from the UI —
+                // logged at tap time so a log shows who switched sessions.
+                DiagnosticTrace.log(
+                    "LT_UI_TAP",
+                    "action=\(isLiveTranslationRunning ? "stop" : "start") state=\(liveTranslation.state) purpose=\(liveTranslation.sessionPurpose.rawValue) personalAIListening=\(isPersonalAIListening)"
+                )
+                if isLiveTranslationRunning {
+                    Task { await liveTranslation.stop() }
+                } else if isPersonalAIListening {
+                    // Starting Live Translation pauses the automatic
+                    // Personal AI session — never on a single, possibly
+                    // habitual tap (physical log 17:38:34): ask first.
+                    DiagnosticTrace.log("LT_UI_CONFIRM", "shown=yes")
+                    isConfirmingLiveTranslationStart = true
+                } else {
+                    startLiveTranslation()
                 }
             }
             .frame(maxWidth: 260)
             .accessibilityIdentifier("aiConversation.startStopButton")
+            .confirmationDialog(
+                "Pause Personal AI?",
+                isPresented: $isConfirmingLiveTranslationStart,
+                titleVisibility: .visible
+            ) {
+                Button("Pause Personal AI and start Live Translation") {
+                    DiagnosticTrace.log("LT_UI_CONFIRM", "result=confirmed")
+                    startLiveTranslation()
+                }
+                .accessibilityIdentifier("aiConversation.confirmStartLiveTranslation")
+                Button("Cancel", role: .cancel) {
+                    DiagnosticTrace.log("LT_UI_CONFIRM", "result=cancelled")
+                }
+            } message: {
+                Text("Personal AI is listening on G2. It resumes automatically when you stop Live Translation.")
+            }
 
-            if liveTranslation.state == .listening {
-                Text("AI Conversation keeps running if you leave this screen.")
+            if isPersonalAIListening {
+                // The button above replaces the running Personal AI session
+                // — say so before it is pressed, not after.
+                Text("Starting Live Translation pauses Personal AI. It resumes automatically when you stop Live Translation.")
+                    .font(.footnote)
+                    .foregroundStyle(AppColor.textSecondary)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, AppMetrics.Spacing.lg)
+                    .accessibilityIdentifier("aiConversation.personalAIPauseNotice")
+            }
+
+            if isLiveTranslationRunning {
+                Text("Live Translation keeps running if you leave this screen.")
                     .font(.footnote)
                     .foregroundStyle(AppColor.textSecondary)
                     .multilineTextAlignment(.center)
@@ -121,6 +146,29 @@ struct AIConversationView: View {
         .padding(AppMetrics.Spacing.lg)
         .navigationTitle("AI Conversation")
         .navigationBarTitleDisplayMode(.inline)
+    }
+
+    /// The one UI path to `AIConversationEngine.start()`.
+    private func startLiveTranslation() {
+        Task {
+            // This screen is only reachable by pushing through
+            // Settings' own `.sheet`. `AIConversationEngine`'s
+            // one app-level `TranslationSession` is hosted on
+            // `RootView` (see its doc comment); the FIRST time
+            // the on-device Translation framework needs to show
+            // its own system UI (e.g. a language-resource
+            // download prompt) for a given phrase, it has to
+            // present on top of RootView — which it cannot do
+            // while Settings' sheet is still covering it
+            // ("Currently, only presenting a single sheet is
+            // supported"), so that translation call hangs
+            // forever waiting for an interaction the user can
+            // never make. Dismissing Settings here costs
+            // nothing — AI Conversation is explicitly designed
+            // to keep running once you leave this screen.
+            appState.isSettingsPresented = false
+            await liveTranslation.start()
+        }
     }
 
     /// A consistent small caption above each of the three main pickers —
@@ -187,6 +235,30 @@ struct AIConversationView: View {
                         .clipShape(RoundedRectangle(cornerRadius: AppMetrics.Radius.medium))
                 }
                 .accessibilityIdentifier("liveTranslation.audioSource.\(source.rawValue)")
+                .accessibilityAddTraits(isSelected ? [.isSelected] : [])
+            }
+        }
+    }
+
+    /// The language the wearer asks Personal AI in on G2 ("UK | EN | DE |
+    /// PL") — see `PersonalAILanguage`. Personal AI itself needs no switch:
+    /// a G2 tap always asks it.
+    private var personalAILanguagePicker: some View {
+        HStack(spacing: AppMetrics.Spacing.sm) {
+            ForEach(PersonalAILanguage.allCases, id: \.self) { language in
+                let isSelected = liveTranslation.personalAILanguage == language
+                Button {
+                    liveTranslation.setPersonalAILanguage(language)
+                } label: {
+                    Text(language.displayLabel)
+                        .font(AppTypography.chatPreview.weight(isSelected ? .semibold : .regular))
+                        .padding(.horizontal, AppMetrics.Spacing.sm)
+                        .padding(.vertical, AppMetrics.Spacing.xs)
+                        .background(isSelected ? AppColor.accent : AppColor.secondaryBackground)
+                        .foregroundStyle(isSelected ? Color.white : AppColor.textPrimary)
+                        .clipShape(RoundedRectangle(cornerRadius: AppMetrics.Radius.medium))
+                }
+                .accessibilityIdentifier("aiConversation.personalAILanguage.\(language.rawValue)")
                 .accessibilityAddTraits(isSelected ? [.isSelected] : [])
             }
         }
@@ -301,14 +373,27 @@ struct AIConversationView: View {
 
     private var statusText: String {
         switch liveTranslation.state {
-        case .idle: "Start AI Conversation to see foreign phrases translated on your glasses"
-        case .listening: "Listening..."
+        case .idle: "Start Live Translation to see foreign phrases translated on your glasses"
+        case .listening where isPersonalAIListening: "Personal AI is listening on G2 — just ask your question"
+        case .listening: "Live Translation is on — Personal AI is paused until you stop it"
         case .error: "Something went wrong"
         }
     }
 
     private var buttonTitle: String {
-        liveTranslation.state == .listening ? "Stop" : "Start AI Conversation"
+        isLiveTranslationRunning ? "Stop Live Translation" : "Start Live Translation"
+    }
+
+    /// The automatic (no-tap) Personal AI session is running on G2.
+    private var isPersonalAIListening: Bool {
+        liveTranslation.state == .listening && liveTranslation.sessionPurpose == .personalAI
+    }
+
+    /// The automatic Personal AI session also listens (`state ==
+    /// .listening`), but this button controls Live Translation only:
+    /// starting it pauses Personal AI, stopping it brings Personal AI back.
+    private var isLiveTranslationRunning: Bool {
+        liveTranslation.state == .listening && liveTranslation.sessionPurpose == .liveTranslation
     }
 }
 

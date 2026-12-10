@@ -31,12 +31,22 @@ protocol PersonalAIContextBuilding: Sendable {
 /// "do not remember" semantics.
 protocol PersonalAIConversationStore: Sendable {
     func loadConversation(id: UUID) async -> [PersonalAIChatMessage]
-    func append(_ message: PersonalAIChatMessage, conversationID: UUID) async
+    /// Appends `message` to `conversationID`. `makeCurrent: true` (what the
+    /// two-argument overload below does) also makes it the conversation AI
+    /// Chat reopens; a surface writing into its OWN conversation (G2's
+    /// "Even G2") passes `false` so it never takes over AI Chat.
+    func append(_ message: PersonalAIChatMessage, conversationID: UUID, makeCurrent: Bool) async
     func replaceConversation(id: UUID, messages: [PersonalAIChatMessage]) async
     /// The most recent conversation id, or a freshly created one — Personal
     /// AI Chat "always opens".
     func currentConversationID() async -> UUID
     func startNewConversation() async -> UUID
+    /// Makes an **existing** conversation the current one (selected from
+    /// history) — distinct from `startNewConversation()`, which creates a
+    /// new id. Persisted so relaunching the app resumes here, exactly like
+    /// `append`/`startNewConversation` already persist their own choice of
+    /// current conversation.
+    func setCurrentConversation(_ id: UUID) async
 
     // MARK: Phase 2 — sync / backup / restore awareness
 
@@ -56,4 +66,26 @@ protocol PersonalAIConversationStore: Sendable {
     func replaceAllConversations(_ conversations: [PersonalAIConversation], messages: [PersonalAIChatMessage]) async
     /// Remove every conversation and message (account deletion).
     func wipe() async
+}
+
+extension PersonalAIConversationStore {
+    /// AI Chat's append: the conversation written to becomes the current one.
+    func append(_ message: PersonalAIChatMessage, conversationID: UUID) async {
+        await append(message, conversationID: conversationID, makeCurrent: true)
+    }
+}
+
+/// A Personal AI answer produced for a surface outside AI Chat.
+struct PersonalAIQuestionAnswer: Sendable, Equatable {
+    var text: String
+    var provider: PersonalAIGenerationResult.Provider
+}
+
+/// How a non-chat surface (G2 today) asks Personal AI a question. Lets
+/// `AIConversationEngine` route a G2 Personal AI question to the shared
+/// JARVIS turn pipeline without ever referencing `PersonalAIService`.
+/// `nil` means no answer could be produced.
+@MainActor
+protocol PersonalAIQuestionAnswering: AnyObject {
+    func answerG2Question(_ text: String) async -> PersonalAIQuestionAnswer?
 }

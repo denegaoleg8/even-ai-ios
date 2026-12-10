@@ -50,3 +50,10 @@ export function keyIsInOwnerNamespace(key: string, ownerTag: string): boolean {
   const body = strippingRecognisedVersionPrefix(key);
   return body === ownerTag || body.startsWith(ownerTag + "/");
 }
+
+/// The current-version object-key prefix for an owner — everything the
+/// account-wide delete enumerates. Mirrors
+/// `BackupObjectNamespace.ownerRoot(ownerTag:)` (Swift): `backup/v1/<ownerTag>/`.
+export function ownerNamespacePrefix(ownerTag: string): string {
+  return `backup/v${CURRENT_NAMESPACE_VERSION}/${ownerTag}/`;
+}

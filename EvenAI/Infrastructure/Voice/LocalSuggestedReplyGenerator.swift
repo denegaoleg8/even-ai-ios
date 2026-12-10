@@ -57,23 +57,65 @@ struct LocalSuggestedReplyGenerator: SuggestedReplyGenerating {
     }
 
     func generateReplies(for turn: ConversationTurn, context: SuggestedReplyContext) async throws -> [SuggestedReply] {
+        // TEMPORARY runtime-forensic trace (physical G2 memory-grounding
+        // investigation) — content-free: presence/count only, never the
+        // memory text itself. Answers, from a real device run, whether
+        // this local pass even HAD memory to offer either tier, before
+        // either tier is attempted.
+        #if DEBUG
+        DiagnosticTrace.log(
+            "G2_GENERATOR_ROUTE",
+            "attemptedFoundationModels=yes foundationModelsOverrideInUse=\(foundationModelsOverride != nil ? "yes" : "no") "
+                + "contextHasProseMemory=\(context.personalAIContext != nil && !(context.personalAIContext?.isEmpty ?? true) ? "yes" : "no") "
+                + "contextHasStructuredMemory=\(context.personalAIRelevantFact != nil ? "yes" : "no") turnID=\(turn.id)"
+        )
+        #endif
         if let foundationModelsOverride {
             do {
-                return try await foundationModelsOverride.generateReplies(for: turn, context: context)
+                let result = try await foundationModelsOverride.generateReplies(for: turn, context: context)
+                #if DEBUG
+                DiagnosticTrace.log("G2_PROVIDER", "selected=foundationModelsOverride turnID=\(turn.id)")
+                DiagnosticTrace.log("G2_GENERATED_RESULT", "tier=foundationModelsOverride suggestionCount=\(result.count) turnID=\(turn.id)")
+                #endif
+                return result
             } catch {
                 DiagnosticTrace.log("REPLIES_FOUNDATION_MODELS_FALLBACK", "reason=\(error)")
+                #if DEBUG
+                DiagnosticTrace.log("G2_FALLBACK", "produced=true turnID=\(turn.id) tier=lightweight")
+                #endif
                 return try await lightweight.generateReplies(for: turn, context: context)
             }
         }
         if #available(iOS 26.0, *) {
+            #if DEBUG
+            DiagnosticTrace.log("G2_GENERATOR_ROUTE", "foundationModelsAvailability=\(SystemLanguageModel.default.availability) turnID=\(turn.id)")
+            // Multi-turn lifecycle diagnostic — content-free (turn identity
+            // and outcome only), schema-consistent with `AIConversationEngine`'s
+            // own `G2_GENERATION_REQUEST`/`G2_GENERATION_RESULT` markers.
+            DiagnosticTrace.log("G2_GENERATION_REQUEST", "turnID=\(turn.id) requestID=\(turn.id) tier=foundationModels")
+            #endif
             do {
-                return try await FoundationModelsReplyGenerator.shared.generateReplies(for: turn, context: context)
+                let result = try await FoundationModelsReplyGenerator.shared.generateReplies(for: turn, context: context)
+                #if DEBUG
+                DiagnosticTrace.log("G2_PROVIDER", "selected=foundationModels turnID=\(turn.id)")
+                DiagnosticTrace.log("G2_GENERATED_RESULT", "tier=foundationModels suggestionCount=\(result.count) turnID=\(turn.id)")
+                DiagnosticTrace.log("G2_GENERATION_RESULT", "turnID=\(turn.id) requestID=\(turn.id) tier=foundationModels accepted=yes reason=current")
+                #endif
+                return result
             } catch {
                 DiagnosticTrace.log("REPLIES_FOUNDATION_MODELS_FALLBACK", "reason=\(error)")
+                #if DEBUG
+                DiagnosticTrace.log("G2_FALLBACK", "produced=true turnID=\(turn.id) tier=lightweight reason=\(error)")
+                DiagnosticTrace.log("G2_GENERATION_RESULT", "turnID=\(turn.id) requestID=\(turn.id) tier=foundationModels accepted=no reason=error(\(type(of: error)))")
+                #endif
                 return try await lightweight.generateReplies(for: turn, context: context)
             }
         }
         DiagnosticTrace.log("REPLIES_FOUNDATION_MODELS_FALLBACK", "reason=osVersionTooOld")
+        #if DEBUG
+        DiagnosticTrace.log("G2_FALLBACK", "produced=true turnID=\(turn.id) tier=lightweight reason=osVersionTooOld")
+        DiagnosticTrace.log("G2_GENERATION_RESULT", "turnID=\(turn.id) requestID=\(turn.id) tier=foundationModels accepted=no reason=osVersionTooOld")
+        #endif
         return try await lightweight.generateReplies(for: turn, context: context)
     }
 }
@@ -126,6 +168,14 @@ struct FoundationModelsReplyGenerator: SuggestedReplyGenerating {
     /// long history.
     private static let maxRecentTurnsInPrompt = 4
 
+    // Truthfulness (physical regression: fabricated "I love latte."/"I love
+    // reading books." when nothing actually supported either). "Directly
+    // answer… never generic filler" alone pressures the model toward
+    // inventing a plausible-sounding personal claim when it has nothing to
+    // ground one in — the added sentence below closes that generally (no
+    // topic list): personal notes, if present in the prompt, may supply
+    // real content; absent that, a specific personal claim must not be
+    // invented, and staying general is the honest choice instead.
     private static let instructions = """
         You are helping someone in a live, spoken conversation reply quickly. \
         Given the other person's most recent phrase (and recent conversation \
@@ -133,8 +183,17 @@ struct FoundationModelsReplyGenerator: SuggestedReplyGenerating {
         might actually say next. Each reply must be written in the SAME \
         language as the original phrase, and must directly answer or \
         respond to what was actually said — never a generic greeting or \
-        filler unrelated to the content. Keep every reply short enough to \
-        read at a glance on a small display.
+        filler unrelated to the content. Never state a specific personal \
+        fact about that person — a favorite, a hobby, an opinion, a \
+        possession, what they're doing right now, anything like that — \
+        unless it is actually supported by notes provided above or by what \
+        was just said; if nothing supports it, keep the reply general \
+        instead of inventing one. This applies even to something that \
+        sounds like a safe, generic guess — "I usually just read and \
+        relax" or "I like watching movies and exercising" are STILL \
+        invented specific claims if nothing supports them, not acceptable \
+        filler. Keep every reply short enough to read at a glance on a \
+        small display.
         """
 
     func generateReplies(for turn: ConversationTurn, context: SuggestedReplyContext) async throws -> [SuggestedReply] {

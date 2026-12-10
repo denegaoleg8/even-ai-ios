@@ -21,4 +21,9 @@ enum AppLogger {
     static let networking = Logger(subsystem: subsystem, category: "networking")
     static let chat = Logger(subsystem: subsystem, category: "chat")
     static let persistence = Logger(subsystem: subsystem, category: "persistence")
+    /// Which Personal AI provider tier answered and why a tier failed —
+    /// tier names, fixed availability reasons and error type names only,
+    /// never a prompt, memory or reply. Visible in Console.app for a
+    /// home-screen launch, where `DiagnosticTrace`'s `print` is not.
+    static let personalAI = Logger(subsystem: subsystem, category: "personalAI")
 }

@@ -15,10 +15,12 @@ packages:
   # ARCHITECTURE.md / ROADMAP.md Milestone 4 for why this was chosen over
   # Even Realities' own Even Hub SDK and over direct CoreBluetooth. Pinned
   # to the exact tag verified against at integration time; this SDK is
-  # pre-1.0/beta, so `exactVersion` avoids picking up an unreviewed change.
+  # pre-1.0/beta, so it stays pinned to the exact tag verified against.
+  # Vendored at that tag (0.1.21-beta.5, d655ad8) with one patch — G2 single
+  # taps on a text container were dropped; see
+  # Vendor/MentraBluetoothSDK/EVENAI_PATCH.md.
   MentraBluetoothSDK:
-    url: https://github.com/Mentra-Community/mentra-bluetooth-sdk-ios.git
-    exactVersion: 0.1.21-beta.5
+    path: Vendor/MentraBluetoothSDK
 targets:
   EvenAI:
     type: application

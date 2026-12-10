@@ -287,11 +287,131 @@ struct CrossLingualRetrievalTests {
 
     // MARK: 18 — the G2 surface goes through the same builder
 
-    @Test("18: cross-lingual rescue also works on the .g2Replies surface")
+    // F3 (JARVIS): semantic retrieval is a Personal AI feature. Live
+    // Translation's `.g2Replies` surface deliberately stays exactly lexical,
+    // so enabling the on-device model never changes Live Translation.
+    @Test("18: Live Translation's .g2Replies surface stays lexical — no semantic rescue there")
     func g2SurfaceCrossLingual() async throws {
         let store = await seeded(mem("Віддає перевагу еспресо без цукру.", .preferences))
         let c = await ctx(builder(store: store, scorer: ScriptedSemanticScorer(groups: coffeeGroup()), index: try freshIndex()),
                           "What coffee should I order?", surface: .g2Replies)
-        #expect(retrieved(c, contains: "еспресо"))
+        #expect(retrieved(c, contains: "еспресо") == false)
+        #expect(c.semanticMatches.isEmpty)
+    }
+}
+
+// MARK: - F3: additive semantic gate + F2 fallback (deterministic vectors)
+
+@Suite("F3: semantic additions are gated, bounded and never replace lexical retrieval or F2")
+struct F3SemanticGateTests {
+
+    private func rec(_ text: String, _ category: MemoryCategory = .preferences) -> MemoryRecord {
+        MemoryRecord(category: category, canonicalContent: text)
+    }
+
+    /// Unit vector along `axis` mixed with a shared component so cosines are graded.
+    private func vec(_ axis: Int, weight: Float = 1, dims: Int = 16) -> [Float] {
+        var v = [Float](repeating: 0.2, count: dims); v[axis] += weight; return v
+    }
+
+    private func query(_ surface: PersonalAISurface = .personalChat) -> RetrievalQuery {
+        RetrievalQuery(text: "q", surface: surface)
+    }
+
+    @Test("large store: only records that stand out (z ≥ threshold) are added, at most 3, best first")
+    func zGate() {
+        let records = (0..<10).map { rec("note \($0)") }
+        var vectors: [UUID: [Float]] = [:]
+        for (i, r) in records.enumerated() { vectors[r.id] = vec(i) }
+        let queryVector = vec(0)
+        let matches = MemoryRetriever.semanticMatches(query(), from: records,
+                                                      semantic: .init(queryVector: queryVector, recordVectors: vectors), excluding: [])
+        #expect(matches.map(\.record.id) == [records[0].id])
+        #expect(matches.count <= MemoryRetriever.semanticMatchLimit)
+    }
+
+    @Test("records already chosen lexically are not added again; ineligible records are never added")
+    func exclusionsAndEligibility() {
+        var deleted = rec("deleted"); deleted.status = .deleted
+        var expired = rec("expired"); expired.expiresAt = Date().addingTimeInterval(-60)
+        let rule = rec("rule", .rules)
+        let lexical = rec("lexical")
+        var g2Only = rec("g2 only"); g2Only.scope = .g2Replies
+        let records = [deleted, expired, rule, lexical, g2Only]
+        let vectors = Dictionary(uniqueKeysWithValues: records.map { ($0.id, vec(0)) })
+        let matches = MemoryRetriever.semanticMatches(query(), from: records,
+                                                      semantic: .init(queryVector: vec(0), recordVectors: vectors), excluding: [lexical.id])
+        #expect(matches.isEmpty)
+    }
+
+    @Test("small store: only the best match with a clearly positive cosine is added")
+    func smallStore() {
+        let a = rec("a"), b = rec("b")
+        let vectors: [UUID: [Float]] = [a.id: [1, 0, 0], b.id: [0, 1, 0]]
+        let matches = MemoryRetriever.semanticMatches(query(), from: [a, b],
+                                                      semantic: .init(queryVector: [1, 0, 0], recordVectors: vectors), excluding: [])
+        #expect(matches.map(\.record.id) == [a.id])
+        let none = MemoryRetriever.semanticMatches(query(), from: [a, b],
+                                                   semantic: .init(queryVector: [0, 0, 1], recordVectors: vectors), excluding: [])
+        #expect(none.isEmpty)
+    }
+
+    @Test("F2 still fires when nothing matched lexically, even though F3 found something; nothing is shown twice")
+    func f2StillFires() async throws {
+        let dir = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("f3g-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let store = InMemoryPersonalMemoryStore()
+        await store.upsert([rec("Мій зріст 170 см"), rec("Моє хобі — плавання"), rec("Я готую проєкт Atlas")])
+        let scorer = ScriptedSemanticScorer(groups: [["Мій зріст 170 см", "Скільки я зростом?"]])
+        let builder = DefaultPersonalAIContextBuilder(store: store, semanticScorer: scorer, vectorIndex: EmbeddingVectorIndex(directory: dir))
+        let c = await builder.buildContext(PersonalAIContextRequest(surface: .personalChat, userMessage: "Скільки я зростом?", offersUnmatchedRecentNotes: true))
+        #expect(c.semanticMatches.map(\.canonicalContent) == ["Мій зріст 170 см"])
+        #expect(c.unmatchedNoteCount == 2, "F2 still offers the other notes")
+        #expect(c.systemPromptText.components(separatedBy: "Мій зріст 170 см").count == 2, "shown once")
+        #expect(c.systemPromptText.contains(PersonalAIContextRenderer.semanticMatchesLead))
+        #expect(!c.systemPromptText.contains(PersonalAIContextRenderer.noMemoryMatchedNote))
+    }
+
+    @Test("memory disabled: no semantic additions and nothing embedded")
+    func memoryDisabled() async throws {
+        let dir = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("f3d-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let store = InMemoryPersonalMemoryStore()
+        await store.upsert([rec("Мій зріст 170 см")])
+        await store.setMemoryEnabledGlobally(false)
+        let scorer = ScriptedSemanticScorer(groups: [["Мій зріст 170 см", "Скільки я зростом?"]])
+        let builder = DefaultPersonalAIContextBuilder(store: store, semanticScorer: scorer, vectorIndex: EmbeddingVectorIndex(directory: dir))
+        let c = await builder.buildContext(PersonalAIContextRequest(surface: .personalChat, userMessage: "Скільки я зростом?"))
+        #expect(c.semanticMatches.isEmpty)
+        #expect(await scorer.embedCallCount == 0)
+    }
+
+    @Test("a semantic step over the 2 s budget falls back to lexical on time and says so")
+    func semanticBudgetExceededFallsBack() async throws {
+        let store = InMemoryPersonalMemoryStore()
+        await store.upsert([
+            MemoryRecord(category: .preferences, canonicalContent: "Prefers espresso without sugar.", importance: 0.5),
+            MemoryRecord(category: .preferences, canonicalContent: "Віддає перевагу еспресо без цукру.", importance: 0.5),
+        ])
+        let dir = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("budget-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let b = DefaultPersonalAIContextBuilder(store: store, semanticScorer: SlowSemanticScorer(delay: .seconds(6)), vectorIndex: EmbeddingVectorIndex(directory: dir))
+        let started = ContinuousClock.now
+        let c = await b.buildContext(PersonalAIContextRequest(surface: .personalChat, userMessage: "Prefers espresso?"))
+        let elapsed = ContinuousClock.now - started
+        #expect(elapsed < .seconds(4), "the turn is bounded by the 2 s budget, not the slow model")
+        #expect(c.semanticMatches.isEmpty, "no semantic additions when the budget was exceeded")
+        #expect(c.relevantMemories.contains { $0.canonicalContent.contains("espresso without sugar") }, "lexical retrieval still answers")
+    }
+}
+
+/// Embeds only after `delay` — models a cold E5 load that outlasts the
+/// builder's semantic budget. Cancellable, like the real per-text loop.
+private struct SlowSemanticScorer: SemanticMemoryScoring {
+    let delay: Duration
+    var modelIdentifier: String { "slow-test-v1" }
+    func embed(_ texts: [String]) async throws -> [[Float]] {
+        try await Task.sleep(for: delay)
+        return texts.map { _ in [1, 0, 0] }
     }
 }

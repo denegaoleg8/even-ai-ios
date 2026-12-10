@@ -1,4 +1,5 @@
 import Foundation
+import OSLog
 
 /// The minimal HTTP seam `OpenAIResponsesTransport` needs — narrow enough
 /// that tests can substitute a fake and never touch the network, and
@@ -139,5 +140,6 @@ struct OpenAIResponsesTransport: PersonalAIRemoteTransport {
     /// carry model/user content).
     private static func logTransport(_ detail: String) {
         DiagnosticTrace.log("PERSONAL_AI_REMOTE_TRANSPORT", detail)
+        AppLogger.personalAI.notice("PERSONAL_AI_REMOTE_TRANSPORT \(detail, privacy: .public)")
     }
 }

@@ -159,14 +159,26 @@ final class GlassesSpeechTranscriber: OnDeviceTranscribing, @unchecked Sendable 
     /// mechanism `beginNewSession(recognizer:)` already uses for
     /// duration-limit rollovers — G2's mic is never toggled, only the
     /// recognizer underneath it changes.
+    ///
+    /// Mid-session, a locale whose recognizer can't run right now (none for
+    /// that locale, or not available) is refused and the working one is
+    /// kept — `locale` always names the recognizer actually listening, so
+    /// a caller can tell whether the switch took effect.
     func setLocale(_ newLocale: Locale) {
         guard newLocale.identifier != locale.identifier else { return }
+        guard isActive else {
+            locale = newLocale
+            recognizer = nil
+            return
+        }
+        guard let freshRecognizer = SFSpeechRecognizer(locale: newLocale), freshRecognizer.isAvailable else {
+            DiagnosticTrace.log("LOCAL_STT_LOCALE_UNAVAILABLE", "requested=\(newLocale.identifier) kept=\(locale.identifier)")
+            return
+        }
         locale = newLocale
-        recognizer = nil
-        guard isActive, let freshRecognizer = SFSpeechRecognizer(locale: newLocale) else { return }
         recognizer = freshRecognizer
         beginNewSession(recognizer: freshRecognizer)
-        DiagnosticTrace.log("LOCAL_STT_LOCALE_CHANGED", "locale=\(newLocale.identifier) reason=midSessionSwitch")
+        DiagnosticTrace.log("LOCAL_STT_LOCALE_CHANGED", "locale=\(newLocale.identifier) reason=midSessionSwitch onDeviceSupported=\(freshRecognizer.supportsOnDeviceRecognition)")
     }
 
     func startTranscribing(pcmUpdates: AsyncStream<Data>) async throws -> AsyncThrowingStream<TranscriptionUpdate, Error> {

@@ -19,6 +19,29 @@
   // never read this value. It MUST be replaced with a real namespace id
   // before any real `wrangler deploy`.
   "kv_namespaces": [
-    { "binding": "REPLAY_NONCES", "id": "REPLACE_BEFORE_REAL_DEPLOY" }
-  ]
+    { "binding": "REPLAY_NONCES", "id": "REPLACE_BEFORE_REAL_DEPLOY" },
+    // Ownership-adoption state (registered ownership public keys, adopt
+    // challenges, attested App Attest keys — see src/adopt.ts). Also no real
+    // namespace created; same placeholder-only posture as REPLAY_NONCES.
+    // Kept SEPARATE from REPLAY_NONCES so presign-replay dedupe and
+    // ownership-adoption state never share key space.
+    { "binding": "OWNERSHIP_STATE", "id": "REPLACE_BEFORE_REAL_DEPLOY" }
+  ],
+  // App Attest assertion replay protection (see
+  // src/appAttestReplayDurableObject.ts). UNLIKE the KV bindings above,
+  // Durable Object bindings need no manually-assigned namespace id — there
+  // is no "REPLACE_BEFORE_REAL_DEPLOY" placeholder to fill in here, because
+  // this declaration alone does not create anything: a Durable Object
+  // namespace only comes into existence the first time `wrangler deploy`
+  // actually runs, which this pass never does. Locally, this declaration
+  // exists ONLY so `@cloudflare/vitest-plugin`'s Miniflare simulation can
+  // run `AppAttestReplayDurableObject` in-memory for tests (see
+  // test/appAttestReplayDurableObject.test.ts) — exactly the same
+  // "simulated locally, never touches real infrastructure" posture the
+  // R2/KV bindings above already have. `new_sqlite_classes` is Cloudflare's
+  // current-recommended storage backend for new Durable Object classes.
+  "durable_objects": {
+    "bindings": [{ "name": "APP_ATTEST_REPLAY", "class_name": "AppAttestReplayDurableObject" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["AppAttestReplayDurableObject"] }]
 }

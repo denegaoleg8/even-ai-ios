@@ -567,6 +567,22 @@ extension MentraGlassesTransport: MentraBluetoothSDKDelegate {
             return
         }
 
+        // Single-tap "Ask Personal AI" — the SDK-audit finding this arms:
+        // `single_tap` (`OsEventType.click` in the vendored G2.swift) was
+        // parsed by the SDK but consumed nowhere in this app. Checked
+        // AFTER the swipe branch (which only matches `"swipe_up"`/
+        // `"swipe_down"`, never this) and the double-tap branch (an exact
+        // `"double_tap"` match, never this) above, so there is no gesture
+        // collision at the SDK event-name level — each gesture name is
+        // handled by exactly one branch. Same "this transport doesn't know
+        // what it means" philosophy as `returnToLiveRequested` above: it
+        // only reports the gesture.
+        if touch.gestureName == "single_tap" {
+            DiagnosticTrace.log("G2_DISPLAY_TRACE", "ASK_PERSONAL_AI_REQUESTED (single_tap)")
+            broadcastNavigation(.askPersonalAIRequested)
+            return
+        }
+
         // SDK-audit fix: proactively re-send our currently active page when
         // the firmware reports it killed our display. This does not bypass
         // or fake anything — it calls the exact same public

@@ -1,4 +1,5 @@
 import Foundation
+import OSLog
 
 /// The remote-capable tier of the Personal AI provider router. Talks to
 /// `transport` (a `PersonalAIRemoteTransport`) using a credential from
@@ -65,11 +66,23 @@ struct RemotePersonalAIModelProvider: PersonalAIModelProviding {
 
         let remoteRequest = Self.remoteRequest(from: request)
 
+        // Content-free request fingerprint — proves each physical turn builds
+        // a fresh, distinct remote request (a stale/cached request across
+        // turns would show identical hashes). Hashes are one-way SHA-256
+        // prefixes; lengths and counts are metadata. Never the message text,
+        // the rendered context, or the token.
+        Self.log(
+            providerID: providerID,
+            outcome: "request userHash=\(DiagnosticTrace.safeHash(remoteRequest.userMessage)) userLen=\(remoteRequest.userMessage.count) "
+                + "ctxHash=\(DiagnosticTrace.safeHash(remoteRequest.contextText)) ctxLen=\(remoteRequest.contextText.count) "
+                + "recentCount=\(remoteRequest.recentMessages.count)"
+        )
+
         do {
             let response = try await Self.withTimeout(timeout) {
                 try await transport.generate(remoteRequest, authorization: token)
             }
-            Self.log(providerID: providerID, outcome: "success failureStage=none credentialPresent=yes endpointConfigured=yes")
+            Self.log(providerID: providerID, outcome: "success failureStage=none credentialPresent=yes endpointConfigured=yes respHash=\(DiagnosticTrace.safeHash(response.text)) respLen=\(response.text.count)")
             return PersonalAIGenerationResult(
                 text: response.text,
                 provider: .cloud,
@@ -103,7 +116,9 @@ struct RemotePersonalAIModelProvider: PersonalAIModelProviding {
             PersonalAIRemoteMessage(role: $0.role == .user ? .user : .assistant, text: $0.text)
         }
         return PersonalAIRemoteRequest(
-            contextText: request.personalContext.systemPromptText,
+            contextText: request.statedPersonalFactsNote.isEmpty
+                ? request.personalContext.systemPromptText
+                : request.personalContext.systemPromptText + "\n\n" + request.statedPersonalFactsNote,
             recentMessages: Array(recent),
             userMessage: request.userMessage,
             maxOutputTokens: request.maxOutputTokens
@@ -124,6 +139,10 @@ struct RemotePersonalAIModelProvider: PersonalAIModelProviding {
     /// the authorization token.
     private static func log(providerID: String, outcome: String) {
         DiagnosticTrace.log("PERSONAL_AI_REMOTE_PROVIDER", "providerID=\(providerID) \(outcome)")
+        // Same content-free line in the system log, so a physical run shows
+        // whether the remote request was built, refused before sending, or
+        // failed — not only when the debugger captures stdout.
+        AppLogger.personalAI.notice("PERSONAL_AI_REMOTE_PROVIDER providerID=\(providerID, privacy: .public) \(outcome, privacy: .public)")
     }
 
     /// Races the real call against a timeout, cancelling whichever loses.

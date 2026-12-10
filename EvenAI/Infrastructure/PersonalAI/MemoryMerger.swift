@@ -42,6 +42,20 @@ struct MemoryMerger: Sendable {
             return .duplicate(existingID: dup.id, refreshed: refreshed)
         }
 
+        // 1b. The same statement is already kept only as a conversation
+        //     archive (an earlier pass found no fact shape in it) → this
+        //     fact replaces that archive copy instead of sitting beside it.
+        if candidate.record.category != .conversationArchive,
+           let archived = active.first(where: { $0.category == .conversationArchive
+               && TextSimilarity.looksLikeDuplicate($0.canonicalContent, content) }) {
+            var newRecord = candidate.record
+            newRecord.supersedesID = archived.id
+            newRecord.sourceConversationIDs = Array(Set(newRecord.sourceConversationIDs + archived.sourceConversationIDs))
+            newRecord.sourceMessageIDs = Array(Set(newRecord.sourceMessageIDs + archived.sourceMessageIDs))
+            newRecord.entities = Array(Set(newRecord.entities + archived.entities))
+            return .supersede(supersededID: archived.id, newRecord: newRecord)
+        }
+
         // 2. Same category, same subject, disagreeing detail → supersede.
         if let contradicted = active.first(where: { isContradiction(existing: $0, candidateContent: content, category: candidate.record.category) }) {
             var newRecord = candidate.record
@@ -75,7 +89,24 @@ struct MemoryMerger: Sendable {
     // MARK: - Contradiction detection
 
     private func isContradiction(existing: MemoryRecord, candidateContent: String, category: MemoryCategory) -> Bool {
+        // One height, one weight: a new measurement statement replaces the
+        // previous one however either was phrased ("Мій зріст 170 см" →
+        // "Я 172 см ростом") — including one filed earlier as a preference
+        // or a conversation archive, before measurements were recognized.
+        // Same for the user's family composition ("У мене двоє дітей" →
+        // "У мене троє дітей", "I have no kids" → "I have a son" is a
+        // different kind: sons vs children, both kept).
+        if category == .profile,
+           [.profile, .preferences, .conversationArchive].contains(existing.category),
+           let kind = PersonalSelfStatement.singleValuedKind(in: candidateContent),
+           PersonalSelfStatement.singleValuedKind(in: existing.canonicalContent) == kind {
+            return true
+        }
         guard existing.category == category else { return false }
+        // Different kinds of self-fact never update one another.
+        let kindA = PersonalSelfStatement.selfFactKind(in: existing.canonicalContent)
+        let kindB = PersonalSelfStatement.selfFactKind(in: candidateContent)
+        if kindA != nil || kindB != nil, kindA != kindB { return false }
         // Only categories where a single canonical value makes sense.
         guard [.projects, .profile, .preferences, .knowledge, .workingContext].contains(category) else { return false }
 

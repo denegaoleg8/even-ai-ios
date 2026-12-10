@@ -1,5 +1,6 @@
 import Testing
 import Foundation
+import OSLog
 @testable import EvenAI
 
 /// Tests for the remote Personal AI provider seam: `RemotePersonalAIModelProvider`,
@@ -603,5 +604,111 @@ struct RemotePersonalAIProviderTests {
         let captured = await StdoutCapture.capture { _ = try? await provider.generate(request()) }
         #expect(captured.contains("Bearer") == false)
         #expect(captured.contains("Authorization") == false)
+    }
+}
+
+/// **Remote tier diagnostics in the system log.** A physical run launched
+/// with the remote flag (`G2_COMPOSITION remoteDevFlagEnabled=true`) showed
+/// no trace of whether the remote request was built, refused before
+/// sending, or failed on the network — those lines went to stdout only.
+/// These read the process's own unified log (`OSLogStore`) through the real
+/// `RemotePersonalAIModelProvider` / `OpenAIResponsesTransport` /
+/// `FallbackPersonalAIModelProvider`; only the HTTP client and the
+/// credential are fakes, never the real network or a real secret.
+@Suite("Personal AI: remote tier diagnostics reach the system log")
+struct RemotePersonalAISystemLogTests {
+
+    private let fakeToken = "fake-test-token-do-not-use"
+
+    private func request(_ message: String) -> PersonalAIGenerationRequest {
+        PersonalAIGenerationRequest(personalContext: .empty, messages: [], userMessage: message)
+    }
+
+    /// A per-test proxy host, so assertions never see lines logged by tests
+    /// running in parallel.
+    private func transport(host: String, error: Error? = nil, status: Int = 200) -> OpenAIResponsesTransport {
+        OpenAIResponsesTransport(
+            proxyURL: URL(string: "https://\(host)/personal-ai/generate")!,
+            httpClient: FakeOpenAIProxyHTTPClient(status: status, error: error)
+        )
+    }
+
+    /// `personalAI`-category lines logged by this process since `start`.
+    private func systemLog(since start: Date) throws -> [String] {
+        let store = try OSLogStore(scope: .currentProcessIdentifier)
+        return try store.getEntries(at: store.position(date: start))
+            .compactMap { $0 as? OSLogEntryLog }
+            .filter { $0.category == "personalAI" }
+            .map(\.composedMessage)
+    }
+
+    @Test("no credential → the system log says the remote request was refused before sending")
+    func missingCredentialLogged() async throws {
+        let host = "nocred-\(UUID().uuidString.lowercased()).example.invalid"
+        let start = Date().addingTimeInterval(-1)
+        let provider = RemotePersonalAIModelProvider(
+            providerID: "openai", auth: FakePersonalAIRemoteAuth(token: nil), transport: transport(host: host)
+        )
+        await #expect(throws: PersonalAIProviderOutcome.self) { _ = try await provider.generate(request("q")) }
+
+        let lines = try systemLog(since: start)
+        #expect(lines.contains { $0.contains("PERSONAL_AI_REMOTE_PROVIDER") && $0.contains("failureStage=credentialCheck") && $0.contains("reason=missingCredential") }, "\(lines)")
+        #expect(!lines.contains { $0.contains("PERSONAL_AI_REMOTE_TRANSPORT") && $0.contains(host) }, "nothing may be sent without a credential")
+    }
+
+    @Test("DNS failure (-1003) → the system log shows the request was built, sent, and failed on the network with that code")
+    func dnsFailureLogged() async throws {
+        let marker = "remote-dns-\(UUID().uuidString)"
+        let host = "dns-\(UUID().uuidString.lowercased()).example.invalid"
+        let start = Date().addingTimeInterval(-1)
+        let provider = RemotePersonalAIModelProvider(
+            providerID: "openai", auth: FakePersonalAIRemoteAuth(token: fakeToken),
+            transport: transport(host: host, error: URLError(.cannotFindHost))
+        )
+        await #expect(throws: PersonalAIProviderOutcome.self) { _ = try await provider.generate(request(marker)) }
+
+        let lines = try systemLog(since: start)
+        #expect(lines.contains { $0.contains("PERSONAL_AI_REMOTE_PROVIDER") && $0.contains("request userHash=") && $0.contains("userLen=\(marker.count)") }, "\(lines)")
+        #expect(lines.contains { $0.contains("PERSONAL_AI_REMOTE_TRANSPORT") && $0.contains("host=\(host)") && $0.contains("urlErrorCode=-1003") }, "\(lines)")
+        #expect(lines.contains { $0.contains("PERSONAL_AI_REMOTE_PROVIDER") && $0.contains("failed failureStage=transport") }, "\(lines)")
+        #expect(!lines.contains { $0.contains(marker) || $0.contains(fakeToken) }, "question or credential reached the system log")
+    }
+
+    @Test("through the real router: FM fails, remote hits a DNS failure, heuristic answers — every step is in the system log")
+    func routerFallbackChainLogged() async throws {
+        let marker = "remote-chain-\(UUID().uuidString)"
+        let host = "chain-\(UUID().uuidString.lowercased()).example.invalid"
+        let start = Date().addingTimeInterval(-1)
+        let router = FallbackPersonalAIModelProvider(tiers: PersonalAIProviderComposition.tiers(
+            appleProvider: FakePersonalAIModelProvider(error: PersonalAIError.modelUnavailable(reason: "test")),
+            remoteEnabled: true,
+            remoteAuth: FakePersonalAIRemoteAuth(token: fakeToken),
+            remoteTransport: transport(host: host, error: URLError(.cannotFindHost)),
+            heuristicProvider: FakePersonalAIModelProvider(reply: "heuristic", provider: .heuristic)
+        ))
+        let result = try await router.generate(request(marker))
+        #expect(result.provider == .heuristic)
+
+        let lines = try systemLog(since: start)
+        #expect(lines.contains { $0.contains("tier=onDeviceFoundationModel outcome=failed") }, "\(lines)")
+        #expect(lines.contains { $0.contains("PERSONAL_AI_REMOTE_TRANSPORT") && $0.contains("host=\(host)") && $0.contains("urlErrorCode=-1003") }, "\(lines)")
+        #expect(lines.contains { $0.contains("tier=remoteCapableProvider outcome=failed category=transientFailure") }, "\(lines)")
+        #expect(lines.contains { $0.contains("tier=heuristic outcome=success") }, "\(lines)")
+        #expect(!lines.contains { $0.contains(marker) || $0.contains(fakeToken) })
+    }
+
+    @Test("remote success → the system log shows the request and a successful response, without its text")
+    func remoteSuccessLogged() async throws {
+        let marker = "remote-ok-\(UUID().uuidString)"
+        let start = Date().addingTimeInterval(-1)
+        let provider = RemotePersonalAIModelProvider(
+            providerID: "openai", auth: FakePersonalAIRemoteAuth(token: fakeToken),
+            transport: FakePersonalAIRemoteTransport(reply: "reply-\(marker)")
+        )
+        _ = try await provider.generate(request(marker))
+
+        let lines = try systemLog(since: start)
+        #expect(lines.contains { $0.contains("PERSONAL_AI_REMOTE_PROVIDER") && $0.contains("success failureStage=none") && $0.contains("respLen=") }, "\(lines)")
+        #expect(!lines.contains { $0.contains(marker) || $0.contains(fakeToken) })
     }
 }

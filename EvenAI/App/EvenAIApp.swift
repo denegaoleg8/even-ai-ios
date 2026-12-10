@@ -1,4 +1,5 @@
 import SwiftUI
+import OSLog
 import SwiftData
 
 @main
@@ -49,7 +50,11 @@ struct EvenAIApp: App {
         _languageTranslator = State(initialValue: translator)
         _agentContextStore = State(initialValue: agentContextStore)
         _glassesChatProvider = State(initialValue: glassesChatProvider)
-        _personalAI = State(initialValue: PersonalAIContainer.live.makeService())
+        // Held as a local so G2 can store what the wearer tells Personal AI
+        // on the glasses through THIS service's own extraction path (G2 →
+        // AI Chat) — the same instance the AI tab uses.
+        let personalAIService = PersonalAIContainer.live.makeService()
+        _personalAI = State(initialValue: personalAIService)
         // Local-first architecture pass: Milestone 8b hardcoded
         // OpenAIRealtimeTranscriber as THE production transcriber
         // (abandoning GlassesSpeechTranscriber specifically because it
@@ -80,6 +85,12 @@ struct EvenAIApp: App {
             mode: { Self.resolveTranscriptionProviderMode(defaults: .standard) },
             resolveLocale: { Self.resolveOnDeviceLocale(sourceLanguageModeDefaults: .standard) }
         )
+        // The ONE canonical Personal AI resolution point for normal G2
+        // Conversation, shared by identity between the local (immediate)
+        // and remote (DEBUG async) reply generators below — see
+        // `PersonalAIContextCache`'s own doc comment for the architectural
+        // reasoning.
+        let g2PersonalAIContextCache = PersonalAIContextCache()
         let liveTranslation = AIConversationEngine(
             glassesTransport: AppContainer.live.glassesTransport,
             transcriber: transcriberRouter,
@@ -111,30 +122,78 @@ struct EvenAIApp: App {
             // every failure path (no memory / memory disabled / timeout /
             // account switch) delegates to `LocalSuggestedReplyGenerator`
             // unchanged. `AIConversationEngine` knows nothing about Personal AI.
-            replyGenerator: PersonalAIContextEnrichingSuggestedReplyGenerator(
+            //
+            // `g2PersonalAIContextCache` (below) is shared, by identity, with
+            // `remoteG2ReplyGenerator(cache:)` — the fix for Personal AI
+            // context resolution being "optional enrichment attached only to
+            // certain providers": the local pass here (almost always the
+            // first to reach any given turn) resolves it ONCE; the async
+            // remote pass, scheduled strictly afterward, reuses that exact
+            // result instead of independently re-querying retrieval. See
+            // `PersonalAIContextCache`'s own doc comment.
+            // Shared knowledge → G2: the local decorator now ALSO answers a
+            // question the other person asks the wearer from the shared
+            // Personal AI memory — see `makeLocalG2ReplyGenerator`. What the
+            // wearer tells Personal AI on G2 is remembered by the JARVIS
+            // pipeline itself (`personalAIAnswerer`).
+            replyGenerator: Self.makeLocalG2ReplyGenerator(
                 base: LocalSuggestedReplyGenerator(),
                 contextBuilder: PersonalAIContainer.live.contextBuilder,
                 ownerID: { PersonalAIContainer.live.ownerBox.ownerID },
-                conversationProfile: { Self.resolveConversationProfile(defaults: .standard) }
+                conversationProfile: { Self.resolveConversationProfile(defaults: .standard) },
+                modelProvider: PersonalAIContainer.live.modelProvider,
+                contextCache: g2PersonalAIContextCache
             ),
-            // Phase 3 — G2 → Personal AI remote reasoning (DEBUG physical-test
-            // path only). A SECOND, asynchronous reply generator that runs the
-            // exact same provider-independent Personal AI router Personal AI
-            // Chat uses (`PersonalAIContainer.live.modelProvider`), wrapped in
-            // the SAME enrichment decorator so it receives only the local,
-            // token-budgeted Personal AI context block — never a raw memory
-            // record — and inherits its memory-disabled / owner-switch /
-            // timeout fallbacks. `nil` in Release and in DEBUG with
-            // `PersonalAIRemoteDevFlag` off, so `AIConversationEngine` runs
-            // exactly its existing local reply path. See
-            // `AIConversationEngine.enhanceRepliesRemotely`.
+            // RECOVERY, REVISED: the fabrication that motivated setting this
+            // to `nil` outright traced to the ordinary-turn AMBIENT
+            // ENRICHMENT path, not to the remote tier's mere presence — see
+            // `PersonalAIContextEnrichingSuggestedReplyGenerator
+            // .generateReplies`'s own "RECOVERY" comment: that decorator now
+            // ALWAYS falls through to `base.generateReplies` unenriched for
+            // an ordinary turn, for BOTH the local and this remote pass
+            // (same decorator type, same unconditional cut). Re-wiring
+            // `remoteG2ReplyGenerator(cache:)` here restores the composition
+            // to its designed shape (`PersonalAIRemoteDevFlag`-gated,
+            // fail-safe, DEBUG-only) without reopening that fabrication
+            // path: `PersonalAIModelReplyGenerator.generateReplies` itself
+            // *requires* a non-empty `context.personalAIContext` block
+            // (`guard let block = context.personalAIContext... else throw
+            // .noPersonalization`) and the decorator no longer ever supplies
+            // one for an ordinary turn — so even wired back in, this pass
+            // cannot currently serve a real request; it can only ever
+            // no-op-throw straight to the local/lightweight fallback below
+            // it. Making it ACTUALLY serve ordinary G2 turns again would
+            // mean either changing that guard (a provider contract change)
+            // or re-enabling ordinary-turn enrichment (the memory path this
+            // recovery specifically disconnected) — both out of scope this
+            // task. See `AIConversationEngine.enhanceRepliesRemotely` and
+            // `PersonalAIContextEnrichingSuggestedReplyGenerator`'s own
+            // "RECOVERY" comment for the matching local-side cut.
             glassesChatProvider: glassesChatProvider,
-            remoteReplyGenerator: Self.remoteG2ReplyGenerator()
+            remoteReplyGenerator: Self.remoteG2ReplyGenerator(cache: g2PersonalAIContextCache),
+            // JARVIS shared pipeline: a G2 Personal AI question is answered
+            // by the SAME `PersonalAIService.turnPipeline` AI Chat uses (its
+            // own "Even G2" conversation), never by the reply decorators
+            // above — see `AIConversationEngine.answerAskPersonalAITurn`.
+            personalAIAnswerer: personalAIService,
+            // Personal AI listens by itself whenever G2 is connected and
+            // Live Translation is not running — no tap (user-approved
+            // automatic microphone, 2026-12-02).
+            autoStartPersonalAI: true
         )
         transcriberRouter.onCloudFallback = { [weak liveTranslation] error in
             liveTranslation?.noteCloudFallback(error)
         }
         _liveTranslation = State(initialValue: liveTranslation)
+        #if DEBUG
+        // Physical-retest forensic diagnostic (Part A/C) — logged once at
+        // launch so a physical-device console capture settles, with
+        // certainty, whether the DEBUG-only remote-enhancement path
+        // (`enhanceRepliesRemotely`) was ever in play for that run. No
+        // secret, credential, or endpoint value.
+        DiagnosticTrace.log("G2_COMPOSITION", "remoteDevFlagEnabled=\(PersonalAIRemoteDevFlag.isEnabled)")
+        #endif
+        AppLogger.personalAI.notice("G2_COMPOSITION remoteDevFlagEnabled=\(PersonalAIRemoteDevFlag.isEnabled, privacy: .public)")
     }
 
     /// Reads the SAME persisted `sourceLanguageMode` UserDefaults key
@@ -191,6 +250,33 @@ struct EvenAIApp: App {
         return profile
     }
 
+    /// The production local/immediate G2 reply generator — the ONE place it
+    /// is composed, so tests exercise exactly this wiring with injected
+    /// stores/providers. `modelProvider` is the SAME router AI Chat uses
+    /// (Apple → remote when enabled → heuristic), used by
+    /// `G2ListenerQuestionAnswerer`: an ordinary conversation turn in which
+    /// the other person asks the wearer about themselves is answered from
+    /// the shared memory (same `contextBuilder`, same store as AI Chat).
+    /// Single-tap Ask Personal AI never reaches this generator — the engine
+    /// hands it to the JARVIS pipeline (`personalAIAnswerer`).
+    static func makeLocalG2ReplyGenerator(
+        base: any SuggestedReplyGenerating,
+        contextBuilder: any PersonalAIContextBuilding,
+        ownerID: @escaping @Sendable () -> String?,
+        conversationProfile: @escaping @Sendable () -> ConversationProfile,
+        modelProvider: any PersonalAIModelProviding,
+        contextCache: PersonalAIContextCache = PersonalAIContextCache()
+    ) -> PersonalAIContextEnrichingSuggestedReplyGenerator {
+        PersonalAIContextEnrichingSuggestedReplyGenerator(
+            base: base,
+            contextBuilder: contextBuilder,
+            ownerID: ownerID,
+            conversationProfile: conversationProfile,
+            contextCache: contextCache,
+            listenerAnswerer: G2ListenerQuestionAnswerer(contextBuilder: contextBuilder, modelProvider: modelProvider)
+        )
+    }
+
     /// Phase 3 — G2 → Personal AI remote reasoning. Returns the optional
     /// asynchronous remote reply generator for `AIConversationEngine`, or
     /// `nil` when the DEBUG-only `PersonalAIRemoteDevFlag` is off — which is
@@ -208,7 +294,13 @@ struct EvenAIApp: App {
     ///
     /// `internal` (not `private`) only so a wiring test can assert the
     /// Release-safe `nil` result when `PersonalAIRemoteDevFlag` is off.
-    static func remoteG2ReplyGenerator() -> (any SuggestedReplyGenerating)? {
+    ///
+    /// `cache`: the SAME `PersonalAIContextCache` instance `init()` passes
+    /// to the local decorator — the whole point of this parameter. A
+    /// default of a fresh, unshared cache keeps every existing call site
+    /// (the wiring test above) compiling and behaving unchanged; only
+    /// `init()`'s real production call passes the shared one explicitly.
+    static func remoteG2ReplyGenerator(cache: PersonalAIContextCache = PersonalAIContextCache()) -> (any SuggestedReplyGenerating)? {
         guard PersonalAIRemoteDevFlag.isEnabled else { return nil }
         return PersonalAIContextEnrichingSuggestedReplyGenerator(
             base: PersonalAIModelReplyGenerator(
@@ -222,7 +314,19 @@ struct EvenAIApp: App {
             ),
             contextBuilder: PersonalAIContainer.live.contextBuilder,
             ownerID: { PersonalAIContainer.live.ownerBox.ownerID },
-            conversationProfile: { Self.resolveConversationProfile(defaults: .standard) }
+            conversationProfile: { Self.resolveConversationProfile(defaults: .standard) },
+            contextCache: cache,
+            // Personal AI → G2 V2 — the one isolated boundary (see
+            // `PersonalAIKnowledgeAdapter`'s own doc comment). Wired ONLY
+            // here, not into the local/immediate decorator above: the
+            // local pass stays exactly as fast as the accepted baseline
+            // (bare context, zero retrieval latency); only this
+            // already-asynchronous, already-grace-windowed remote pass
+            // ever resolves knowledge, over the SAME shared
+            // `PersonalAIContainer.live.contextBuilder` AI Chat itself
+            // uses — one store, one retrieval implementation, no second
+            // memory path.
+            knowledgeAdapter: PersonalAIKnowledgeAdapter(contextBuilder: PersonalAIContainer.live.contextBuilder)
         )
     }
 
