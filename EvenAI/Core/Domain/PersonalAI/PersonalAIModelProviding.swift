@@ -21,17 +21,35 @@ struct PersonalAIGenerationRequest: Hashable, Sendable {
     /// The new user message to respond to.
     var userMessage: String
     var maxOutputTokens: Int
+    /// Personal facts the user STATES in `userMessage` ("Я 170 см ростом"),
+    /// as passive extraction will store them right after this reply. Lets
+    /// every tier acknowledge the fact instead of giving generic advice.
+    /// Empty when memory is off or the conversation is not remembered — a
+    /// tier must then never claim to have remembered anything.
+    var statedPersonalFacts: [String]
 
     init(
         personalContext: PersonalAIContext,
         messages: [PersonalAIChatMessage],
         userMessage: String,
-        maxOutputTokens: Int = 500
+        maxOutputTokens: Int = 500,
+        statedPersonalFacts: [String] = []
     ) {
         self.personalContext = personalContext
         self.messages = messages
         self.userMessage = userMessage
         self.maxOutputTokens = maxOutputTokens
+        self.statedPersonalFacts = statedPersonalFacts
+    }
+
+    /// Instruction for language-model tiers about `statedPersonalFacts`;
+    /// empty when there are none.
+    var statedPersonalFactsNote: String {
+        guard !statedPersonalFacts.isEmpty else { return "" }
+        let facts = statedPersonalFacts.map { "- \($0)" }.joined(separator: "\n")
+        return "In this message the user told you this about themselves, and it is now saved in your memory:\n\(facts)\n"
+            + "Acknowledge it in one short, natural sentence in the user's language (for example, that you will remember it). "
+            + "Do not give advice and do not ask what outcome they want."
     }
 }
 

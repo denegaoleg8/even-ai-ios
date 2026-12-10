@@ -520,13 +520,10 @@ struct PersonalAIMemoryExtractionGateTests {
         #expect(extractor.evaluate(exchange("Яка сьогодні погода"), excludedConversationIDs: [], memoryEnabled: true).gate == .noDurableFactShape)
     }
 
-    /// Still out of scope for the copula shape: no separator at all, a
-    /// colon, the spoken copula "це", a quoted/pasted sentence, and a
-    /// hyphen with nothing on one side. These end at `.noDurableFactShape`.
-    @Test("malformed / no-separator variants stay rejected at .noDurableFactShape", arguments: [
-        "Моє хобі плавання.",          // no copula separator at all
-        "Моє хобі: плавання.",         // colon
-        "Моє хобі це плавання.",       // spoken copula "це"
+    /// Still out of scope for the copula shape: a quoted/pasted sentence,
+    /// and a separator with nothing on one side. These end at
+    /// `.noDurableFactShape`.
+    @Test("malformed variants stay rejected at .noDurableFactShape", arguments: [
         "«Моє хобі — плавання.»",      // pasted with guillemets
         "Моє хобі -",                  // hyphen with no value
         "Моє хобі —",                  // em dash with no value
@@ -536,6 +533,22 @@ struct PersonalAIMemoryExtractionGateTests {
         let result = HeuristicMemoryExtractor().evaluate(exchange(text), excludedConversationIDs: [], memoryEnabled: true)
         #expect(result.candidates.isEmpty)
         #expect(result.gate == .noDurableFactShape)
+    }
+
+    /// F1 (JARVIS): the separator is optional — speech recognition (G2)
+    /// delivers "Мій зріст 170 см" with no dash, and Chat must store the
+    /// same statement the same way. A colon or the spoken copula "це" is
+    /// the same possessive self-statement. Previously these three were
+    /// asserted to be rejected; that dash-only rule is what F1 replaces.
+    @Test("possessive statements without a dash separator are extracted as facts", arguments: [
+        "Моє хобі плавання.",          // no copula separator at all (spoken form)
+        "Моє хобі: плавання.",         // colon
+        "Моє хобі це плавання.",       // spoken copula "це"
+    ])
+    func unseparatedVariantsAreExtracted(_ text: String) {
+        let result = HeuristicMemoryExtractor().evaluate(exchange(text), excludedConversationIDs: [], memoryEnabled: true)
+        #expect(result.candidates.count == 1)
+        #expect(result.gate == .extracted)
     }
 
     /// Physical root cause: the iPhone turn logged `inputLen=18

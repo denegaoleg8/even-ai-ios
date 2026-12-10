@@ -170,7 +170,9 @@ final class FakeOnDeviceTranscriber: OnDeviceTranscribing, @unchecked Sendable {
     private(set) var startCallCount = 0
     private(set) var stopCallCount = 0
     private let finals: [String]
-    private let startError: Error?
+    /// `var` so a test can make starts fail and later succeed again
+    /// (`setStartError(_:)`) — a persistent failure that clears.
+    private var startError: Error?
     /// Retained across the CURRENT `startTranscribing` call so
     /// `emit(_:)`/`emitPartial(_:)`/`failStream(with:)` can drive it on
     /// demand — the same "manual" pattern `ManualContinuousTranscriber`
@@ -220,6 +222,17 @@ final class FakeOnDeviceTranscriber: OnDeviceTranscribing, @unchecked Sendable {
     func failStream(with error: Error) {
         continuation?.finish(throwing: error)
         continuation = nil
+    }
+
+    /// Ends the CURRENT stream cleanly — no error, no stop request: a
+    /// provider that simply stops on its own.
+    func endStream() {
+        continuation?.finish()
+        continuation = nil
+    }
+
+    func setStartError(_ error: Error?) {
+        startError = error
     }
 
     func stopTranscribing() async {

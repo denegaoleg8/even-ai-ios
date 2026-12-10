@@ -75,6 +75,9 @@ struct PersonalAIChatView: View {
             // before pushing — see `isComposerFocused`'s doc comment.
             ToolbarItem(placement: .navigation) {
                 Button {
+                    #if DEBUG
+                    DiagnosticTrace.log("AI_CHAT", "backAction source=historyButton focusBefore=\(isComposerFocused)")
+                    #endif
                     isComposerFocused = false
                     isHistoryPresented = true
                 } label: {
@@ -85,6 +88,9 @@ struct PersonalAIChatView: View {
             ToolbarItem(placement: .primaryAction) {
                 Menu {
                     Button {
+                        #if DEBUG
+                        DiagnosticTrace.log("AI_CHAT", "backAction source=newChat focusBefore=\(isComposerFocused)")
+                        #endif
                         isComposerFocused = false
                         Task { await personalAI.startNewConversation() }
                     } label: {
@@ -105,6 +111,18 @@ struct PersonalAIChatView: View {
             PersonalAIConversationHistoryView()
         }
         .task { await personalAI.open() }
+        // Physical-retest forensic diagnostic (DEBUG-only via
+        // `DiagnosticTrace`) — proves, on the next physical run, whether
+        // `isComposerFocused` ever actually flips to `false` at all (a
+        // keyboard-accessory "Done" tap, a scroll-to-dismiss, or a
+        // tap-outside should all produce a `false` entry here even if the
+        // in-hierarchy toolbar button's own tap handling is the part that's
+        // broken). No user content — a boolean only.
+        .onChange(of: isComposerFocused) { _, focused in
+            #if DEBUG
+            DiagnosticTrace.log("AI_CHAT", "focus=\(focused)")
+            #endif
+        }
     }
 
     @ViewBuilder

@@ -54,6 +54,65 @@ struct HeuristicPersonalAIModelProvider: PersonalAIModelProviding {
             return PersonalAIGenerationResult(text: Self.text(.greeting, language), provider: .heuristic, usedPersonalization: false)
         }
 
+        // 0b. The user just told a personal fact ("Я 170 см ростом") — say
+        //     it is remembered, quoting their own words (no grammar
+        //     rewriting, see `attributedQuote`). Never the generic "decide
+        //     what outcome you want" advice. Only when the pipeline says the
+        //     fact is being stored (memory on, conversation remembered).
+        if let fact = request.statedPersonalFacts.first, !Self.isQuestion(message) {
+            let value = fact.trimmingCharacters(in: CharacterSet(charactersIn: " .!"))
+            var text = Self.text(.rememberedFact, language, value: value)
+            text = Self.applyRulesAndAvoidances(text, context: context)
+            return PersonalAIGenerationResult(text: text, provider: .heuristic, usedPersonalization: true)
+        }
+
+        // 0c. "Якого я зросту?" / "How tall am I?" — answered from the
+        //     newest retrieved record that IS that measurement (by its own
+        //     shape, never by topic words, so "Мій брат має зріст 180 см"
+        //     never answers). Not on file → falls through to the honest
+        //     "not in memory" below.
+        if let kind = PersonalSelfStatement.askedMeasurement(in: message), !context.memoryDisabled,
+           let record = context.relevantMemories
+               .filter({ PersonalSelfStatement.measurement(in: $0.canonicalContent) == kind })
+               .max(by: { $0.updatedAt < $1.updatedAt }),
+           let value = PersonalSelfStatement.measuredValue(in: record.canonicalContent) {
+            let unit: String
+            switch (value.unit ?? (kind == .height ? .centimetres : .kilograms), language) {
+            case (.centimetres, .uk): unit = " см"
+            case (.centimetres, _): unit = " cm"
+            case (.kilograms, .uk): unit = " кг"
+            case (.kilograms, _): unit = " kg"
+            }
+            var text = Self.text(kind == .height ? .yourHeight : .yourWeight, language, value: value.number + unit)
+            text = Self.applyStyle(text, context: context)
+            text = Self.applyRulesAndAvoidances(text, context: context)
+            return PersonalAIGenerationResult(text: text, provider: .heuristic, usedPersonalization: true)
+        }
+
+        // 0d. "Скільки в мене дітей?" / "Do I have kids?" — answered from the
+        //     user's own family statements (by their shape), said back in
+        //     the second person, or quoted when the question is in another
+        //     language. Not on file → the honest "not in memory" below.
+        if let kinds = PersonalSelfStatement.askedFamily(in: message), !context.memoryDisabled {
+            let records = context.relevantMemories
+                .filter { PersonalSelfStatement.family(in: $0.canonicalContent).map(kinds.contains) ?? false }
+                .sorted { $0.updatedAt > $1.updatedAt }
+                .prefix(3)
+            if !records.isEmpty {
+                var text = records.map { Self.saidBack($0, language: language) }.joined(separator: " ")
+                text = Self.applyStyle(text, context: context)
+                text = Self.applyRulesAndAvoidances(text, context: context)
+                return PersonalAIGenerationResult(text: text, provider: .heuristic, usedPersonalization: true)
+            }
+            // No statement about the user's own family: say so — never quote
+            // a relative's family ("У мого брата троє дітей") for it.
+            return PersonalAIGenerationResult(
+                text: Self.applyRulesAndAvoidances(Self.applyStyle(Self.text(.notInMemory, language), context: context), context: context),
+                provider: .heuristic,
+                usedPersonalization: false
+            )
+        }
+
         // 1. Direct answer to a stored profile / identity question ("what is
         //    my name?"). No cloud model, no Apple Intelligence. If the fact
         //    isn't on file we do NOT fabricate one — fall through to the
@@ -66,8 +125,23 @@ struct HeuristicPersonalAIModelProvider: PersonalAIModelProviding {
             }
         }
 
+        // 1b. A recall question ("Яку базу даних ми обрали для Atlas?")
+        //     is answered with the one remembered statement that best
+        //     matches it — not a "this looks related to <project>" opener
+        //     plus whichever excerpt happened to rank first, which gave
+        //     different questions about one project the same reply.
+        if Self.isRecallQuestion(message), !context.memoryDisabled,
+           let best = Self.bestRecallMatch(context.relevantMemories, message) {
+            var text = Self.attributedQuote(best.canonicalContent, language: language)
+            text = Self.applyStyle(text, context: context)
+            text = Self.applyRulesAndAvoidances(text, context: context)
+            return PersonalAIGenerationResult(text: text, provider: .heuristic, usedPersonalization: true)
+        }
+
         var lines: [String] = []
         var usedPersonalization = false
+        var quotedFromMemory = false
+        var quotedArchive = false
 
         // 2. Connect to the most relevant project / person / memory — but
         //    only *anchor* the reply on a memory that genuinely touches THIS
@@ -87,8 +161,10 @@ struct HeuristicPersonalAIModelProvider: PersonalAIModelProviding {
         } else if let person = context.relevantPeople.first, Self.connectsToMessage(person, message) {
             lines.append(Self.text(.aboutPerson, language, value: Self.shortRef(person.canonicalContent)))
             usedPersonalization = true
-        } else if let memory = context.relevantMemories.first, Self.connectsToMessage(memory, message) {
+        } else if let memory = Self.leadingMemory(context.relevantMemories, message) {
             lines.append(Self.attributedQuote(memory.canonicalContent, language: language))
+            quotedFromMemory = true
+            quotedArchive = memory.category == .conversationArchive
             usedPersonalization = true
         } else if let topic = PersonalQuestionShape.selfQuestionTopic(message),
                   let candidate = Self.extractableSelfFact(from: context.relevantMemories, topic: topic) {
@@ -121,14 +197,37 @@ struct HeuristicPersonalAIModelProvider: PersonalAIModelProviding {
             // invented, never paraphrased.
             lines.append(Self.text(.onFile, language, value: candidate))
             usedPersonalization = true
+            quotedFromMemory = true
         }
 
         // 3. Reflect an earlier conversation if one is relevant — same
         //    attribution requirement as above, since a historical excerpt is
         //    raw past conversation text and can equally be first person.
-        if let excerpt = context.historicalExcerpts.first {
+        //    Skipped when the quote above already IS an earlier statement.
+        //    Only an excerpt that shares a content word with this message.
+        if !quotedArchive, let excerpt = context.historicalExcerpts.first,
+           !Self.recallTokens(excerpt.text).isDisjoint(with: Self.recallTokens(message)) {
             lines.append(Self.text(.raisedBefore, language, value: excerpt.text))
             usedPersonalization = true
+            quotedFromMemory = true
+        }
+
+        // 3b. A question about the user themselves is answered from memory
+        //     or honestly declined — never with the generic advice template
+        //     below, which reads as a random answer to "what did I decide
+        //     about X?" and never fabricates a fact either.
+        if Self.isPersonalQuestion(message), !usedPersonalization {
+            return PersonalAIGenerationResult(
+                text: Self.applyRulesAndAvoidances(Self.applyStyle(Self.text(.notInMemory, language), context: context), context: context),
+                provider: .heuristic,
+                usedPersonalization: false
+            )
+        }
+        if quotedFromMemory, Self.isRecallQuestion(message) {
+            var text = lines.joined(separator: " ")
+            text = Self.applyStyle(text, context: context)
+            text = Self.applyRulesAndAvoidances(text, context: context)
+            return PersonalAIGenerationResult(text: text, provider: .heuristic, usedPersonalization: true)
         }
 
         // 4. Substantive body — echo the ask and offer a direction.
@@ -183,7 +282,7 @@ struct HeuristicPersonalAIModelProvider: PersonalAIModelProviding {
         let l = message.lowercased()
         if l.unicodeScalars.contains(where: { (0x0400...0x04FF).contains($0.value) }) { return .uk }
         let polishSignal = l.unicodeScalars.contains { "ąćęłńóśźż".unicodeScalars.contains($0) }
-            || ["jak ", "jestem", "czym", "gdzie", "się", "sie ", "moje ", "mój "].contains(where: l.contains)
+            || ["jak ", "jestem", "czym", "gdzie", "się", "sie ", "moje ", "mój ", "ile ", "wzrost"].contains(where: l.contains)
         if polishSignal { return .pl }
         let germanSignal = l.unicodeScalars.contains { "äöüß".unicodeScalars.contains($0) }
             || ["ich ", "wie ", "wer ", "bin ", "mein", "heiße", "heisse"].contains(where: l.contains)
@@ -273,8 +372,22 @@ struct HeuristicPersonalAIModelProvider: PersonalAIModelProviding {
             }
         }
 
+        // Occupation stated as "Я юрист" / "Я працюю юристом" / "I'm an
+        // engineer": said back in the second person ("Ти юрист."), never
+        // squeezed into "Ти працюєш як юристом.".
+        var handled: Set<ProfileAspect> = []
+        if asks.contains(.occupation) {
+            let stated = facts.filter { PersonalSelfStatement.isOccupationStatement($0.canonicalContent) }
+                .sorted { $0.updatedAt > $1.updatedAt }
+                .prefix(3)
+            if !stated.isEmpty {
+                parts.append(stated.map { saidBack($0, language: language) }.joined(separator: " "))
+                handled.insert(.occupation)
+            }
+        }
+
         // Deterministic order so a multi-aspect question reads sensibly.
-        for aspect in [ProfileAspect.occupation, .location, .language] where asks.contains(aspect) {
+        for aspect in [ProfileAspect.occupation, .location, .language] where asks.contains(aspect) && !handled.contains(aspect) {
             guard let fact = factMatching(aspect, in: facts) ?? soleFact(facts, whenAsking: asks) else { continue }
             let value = valueFor(aspect, in: fact.canonicalContent)
             switch aspect {
@@ -294,6 +407,17 @@ struct HeuristicPersonalAIModelProvider: PersonalAIModelProviding {
         let candidate = facts.first { ProfileQuestionDetector.parseName(fromFactContent: $0.canonicalContent) != nil }
             ?? soleFact(facts, whenAsking: asked)
         return candidate.flatMap { ProfileQuestionDetector.parseName(fromFactContent: $0.canonicalContent) }
+    }
+
+    /// A stored first-person self-fact said back to the user in the
+    /// question's language when it is the statement's own language ("Ти
+    /// юрист."); otherwise quoted as their words — this tier cannot
+    /// translate.
+    static func saidBack(_ fact: MemoryRecord, language: ResponseLanguage) -> String {
+        if let restated = PersonalSelfStatement.restatedToUser(fact.canonicalContent), restated.language == language {
+            return restated.text
+        }
+        return attributedQuote(fact.canonicalContent, language: language)
     }
 
     private static func onFile(_ fact: MemoryRecord, language: ResponseLanguage) -> String {
@@ -347,9 +471,106 @@ struct HeuristicPersonalAIModelProvider: PersonalAIModelProviding {
         case emptyMessagePrompt, greeting
         case relatedToProject, aboutPerson, mentionedBefore, raisedBefore
         case howIdApproach, decideOutcome, whatsGoingWrong
+        case rememberedFact, yourHeight, yourWeight
         case nameIs, fullNameIs, firstNameIs, lastNameIs, noSurnameOnFile
         case locationIs, occupationIs, languageIs, onFile
         case photoReceivedNoAnalysisYet
+        case notInMemory
+    }
+
+    /// A question about the user's own life/work ("What did I decide about
+    /// the database?", "Яка мета мого проєкту?", "Was ist mein Hobby?") — a
+    /// question (`isQuestion`, or a Ukrainian/DE/PL interrogative opener)
+    /// carrying a first-person pronoun. Grammatical person only — never a
+    /// topic list.
+    static func isPersonalQuestion(_ message: String) -> Bool {
+        guard isRecallQuestion(message) else { return false }
+        let tokens = message.lowercased().components(separatedBy: CharacterSet.alphanumerics.inverted).filter { !$0.isEmpty }
+        let firstPerson: Set<String> = [
+            "i", "my", "me", "mine", "myself", "we", "our", "us",
+            "я", "мій", "моя", "моє", "мої", "мене", "мені", "мною", "ми", "наш", "наша", "наше", "наші", "нас", "нам",
+            "ich", "mein", "meine", "meinen", "meiner", "mir", "mich", "wir", "unser", "unsere",
+            "ja", "mój", "moj", "moja", "moje", "mnie", "nasz", "nasza", "nasze",
+        ]
+        return tokens.contains { firstPerson.contains($0) }
+    }
+
+    /// A question asking for information (EN "?"/opener, or a UK/DE/PL
+    /// interrogative opener) that is not an advice request — "How should I
+    /// prepare for my interview?" keeps the normal advice answer.
+    static func isRecallQuestion(_ message: String) -> Bool {
+        let lower = message.lowercased()
+        let tokens = lower.components(separatedBy: CharacterSet.alphanumerics.inverted).filter { !$0.isEmpty }
+        guard let first = tokens.first else { return false }
+        let interrogativeOpeners: Set<String> = [
+            "що", "чому", "як", "коли", "де", "хто", "який", "яка", "яке", "які", "чи", "скільки", "навіщо", "куди",
+            "was", "warum", "wie", "wann", "wo", "wer", "welche", "welcher", "welches",
+            "co", "czy", "jak", "kiedy", "gdzie", "kto", "jaki", "jaka", "jakie", "dlaczego",
+        ]
+        guard isQuestion(message) || interrogativeOpeners.contains(first) || PersonalQuestionShape.opensWithQuestionWord(message) else { return false }
+        // An advice request ("How should I prepare for my interview?") is not
+        // a recall question — it keeps the normal answer below.
+        let adviceMarkers = ["should", "can you", "could you", "help", "how do i", "how can i",
+                             "порад", "допоможи", "як мені", "що мені робити", "що робити",
+                             "soll", "hilf", "powinien", "powinnam", "pomóż"]
+        return !adviceMarkers.contains(where: lower.contains)
+    }
+
+    /// The retrieved record sharing the most content words with the
+    /// question; among equally good matches the most recently stated one
+    /// ("the deadline moved to 1 December" over "deadline is 15 November").
+    /// `nil` when nothing shares a content word — a cross-language question
+    /// is left to the topic-matched path below.
+    static func bestRecallMatch(_ memories: [MemoryRecord], _ message: String) -> MemoryRecord? {
+        let asked = recallTokens(message)
+        guard !asked.isEmpty else { return nil }
+        var best: (record: MemoryRecord, overlap: Int)?
+        for record in memories {
+            let overlap = asked.intersection(recallTokens(record.canonicalContent)).count
+            guard overlap > 0 else { continue }
+            if let current = best,
+               overlap < current.overlap || (overlap == current.overlap && record.createdAt <= current.record.createdAt) {
+                continue
+            }
+            best = (record, overlap)
+        }
+        return best?.record
+    }
+
+    /// `TextSimilarity` tokens minus question and possessive function words
+    /// its small stopword set keeps ("який", "для", "мій", "what", …) — a
+    /// shared "для" says nothing about whether a statement answers a
+    /// question.
+    static func recallTokens(_ text: String) -> Set<String> {
+        TextSimilarity.tokenSet(text).subtracting(recallFunctionWords)
+    }
+
+    private static let recallFunctionWords: Set<String> = [
+        "what", "which", "when", "where", "who", "why", "how", "whats", "mine",
+        "який", "яка", "яке", "які", "якого", "яку", "коли", "чому", "де", "хто", "чи", "скільки", "навіщо", "куди",
+        "для", "про", "у", "мій", "моя", "моє", "мої", "мого", "мою", "мене", "мені", "наш", "наша", "наше", "наші",
+        "нашого", "нашу", "нас", "нам", "казав", "казала", "говорив", "говорила",
+        "was", "wie", "wann", "wo", "wer", "warum", "welche", "mein", "meine", "unser", "unsere",
+        "co", "czy", "jak", "kiedy", "gdzie", "kto", "jaki", "jaka", "jakie", "dla", "mój", "moja", "moje", "nasz", "nasza",
+    ]
+
+    /// The memory the reply quotes: the first retrieved record that touches
+    /// the message. Among earlier raw statements (`.conversationArchive`)
+    /// that touch it, the most recent one leads — "the deadline moved to
+    /// 1 December" must win over the older "deadline is 15 November".
+    /// Retrieval order can't guarantee that on its own: reading both marks
+    /// both as used, which equalizes their recency.
+    ///
+    /// A raw statement must share a content word with the message
+    /// (`recallTokens`) — a shared "для" or "мені" doesn't make "Для Atlas
+    /// ми обрали PostgreSQL" an answer to "Що мені взяти для подорожі?".
+    static func leadingMemory(_ memories: [MemoryRecord], _ message: String) -> MemoryRecord? {
+        guard let first = memories.first, connectsToMessage(first, message) else { return nil }
+        guard first.category == .conversationArchive else { return first }
+        let asked = recallTokens(message)
+        return memories
+            .filter { $0.category == .conversationArchive && !recallTokens($0.canonicalContent).isDisjoint(with: asked) }
+            .max { $0.createdAt < $1.createdAt }
     }
 
     private static func text(_ sentence: Sentence, _ language: ResponseLanguage, value: String = "") -> String {
@@ -389,6 +610,18 @@ struct HeuristicPersonalAIModelProvider: PersonalAIModelProviding {
         case (.howIdApproach, .pl): return "Oto jak podszedłbym/podeszłabym do „\(value)”: podziel to na konkretne przeszkody, zajmij się najpierw tą, która da najwięcej efektu, i powiedz, co już próbowałeś/aś, żebym mógł/mogła być konkretny/a."
         case (.howIdApproach, .en): return "Here's how I'd approach \"\(value)\": break it into the concrete blockers, tackle the one with the most leverage first, and tell me what you've already tried so I can be specific."
 
+        case (.yourHeight, .uk): return "Твій зріст — \(value)."
+        case (.yourHeight, .en): return "You're \(value) tall."
+        case (.yourHeight, .de): return "Du bist \(value) groß."
+        case (.yourHeight, .pl): return "Masz \(value) wzrostu."
+        case (.yourWeight, .uk): return "Твоя вага — \(value)."
+        case (.yourWeight, .en): return "You weigh \(value)."
+        case (.yourWeight, .de): return "Du wiegst \(value)."
+        case (.yourWeight, .pl): return "Ważysz \(value)."
+        case (.rememberedFact, .uk): return "Запам'ятав: «\(value)»."
+        case (.rememberedFact, .en): return "Got it, I'll remember: “\(value)”."
+        case (.rememberedFact, .de): return "Gemerkt: „\(value)“."
+        case (.rememberedFact, .pl): return "Zapamiętałem: „\(value)”."
         case (.decideOutcome, .uk): return "Зрозуміло. Найкорисніший наступний крок — визначити, якого результату ти хочеш від цього. Скажи мені, і я допоможу цього досягти."
         case (.decideOutcome, .de): return "Verstanden. Der nützlichste nächste Schritt ist wahrscheinlich zu entscheiden, welches Ergebnis du willst — sag mir das, und ich helfe dir dahin zu kommen."
         case (.decideOutcome, .pl): return "Rozumiem. Najbardziej użytecznym następnym krokiem jest chyba zdecydowanie, jaki efekt chcesz osiągnąć — powiedz mi, a pomogę ci to zrobić."
@@ -444,6 +677,11 @@ struct HeuristicPersonalAIModelProvider: PersonalAIModelProviding {
         case (.onFile, .pl): return "Z tego, co mi powiedziałeś/aś: \(value)"
         case (.onFile, .en): return "From what you've told me: \(value)"
 
+        case (.notInMemory, .uk): return "Я ще не маю цього в пам'яті. Розкажи мені про це в AI Chat — і я запам'ятаю."
+        case (.notInMemory, .de): return "Das habe ich noch nicht in meinem Gedächtnis. Erzähl es mir im AI Chat, dann merke ich es mir."
+        case (.notInMemory, .pl): return "Nie mam tego jeszcze w pamięci. Powiedz mi o tym w AI Chat, a zapamiętam."
+        case (.notInMemory, .en): return "I don't have that in my memory yet. Tell me in AI Chat and I'll remember it."
+
         case (.photoReceivedNoAnalysisYet, .uk): return "Фото додано. Аналіз зображень буде доступний після підключення мультимодального AI."
         case (.photoReceivedNoAnalysisYet, .de): return "Foto hinzugefügt. Die Bildanalyse wird verfügbar, sobald eine multimodale KI verbunden ist."
         case (.photoReceivedNoAnalysisYet, .pl): return "Zdjęcie dodane. Analiza obrazów będzie dostępna po podłączeniu multimodalnej AI."
@@ -496,12 +734,17 @@ struct HeuristicPersonalAIModelProvider: PersonalAIModelProviding {
     /// heuristic only *anchors its reply* on a record that connects here and
     /// now, so an unrelated turn never opens with a quoted old memory.
     static func connectsToMessage(_ record: MemoryRecord, _ message: String) -> Bool {
-        let messageTokens = TextSimilarity.tokenSet(message)
+        // Question words and pronouns ("мене", "мій", "what") say nothing
+        // about the topic: "Яка в мене освіта?" must not "connect" to
+        // "Мене звати Олег." and be answered with it.
+        let messageTokens = recallTokens(message)
         guard !messageTokens.isEmpty else { return false }
-        let recordTokens = TextSimilarity.tokenSet(record.canonicalContent)
+        let recordTokens = recallTokens(record.canonicalContent)
             .union(record.entities.flatMap { TextSimilarity.tokens($0) })
+        // (`TextSimilarity.semanticSimilarity` scores these same tokens, so
+        // once content words are disjoint it could only add function-word
+        // overlap.)
         return !messageTokens.isDisjoint(with: recordTokens)
-            || TextSimilarity.semanticSimilarity(message, record.canonicalContent) > 0.12
     }
 
     static func shortRef(_ s: String) -> String {

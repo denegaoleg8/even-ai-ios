@@ -666,6 +666,11 @@ actor AuthenticatedAPIClient {
             throw AuthenticatedAPIClientError.invalidResponse
         }
         guard (200..<300).contains(http.statusCode) else {
+            // Privacy-safe: HTTP status + endpoint-configured only. A 404 here
+            // means the configured backend host answered but has no
+            // `/auth/refresh` route (e.g. a decommissioned deployment) — not
+            // that the refresh token is bad.
+            DiagnosticTrace.log("SESSION_REFRESH_HTTP", "status=\(http.statusCode) endpointConfigured=\(BackendConfiguration.isEndpointConfigured ? "yes" : "no")")
             if http.statusCode == 401 {
                 throw RefreshFailure.permanentlyInvalid(underlying: AuthenticatedAPIClientError.sessionExpired)
             }
@@ -720,6 +725,11 @@ actor AuthenticatedAPIClient {
             throw AuthenticatedAPIClientError.rateLimited(retryAfterSeconds: retryAfterSeconds)
         }
         guard (200..<300).contains(http.statusCode) else {
+            // Privacy-safe: HTTP status + endpoint-configured only. A 404 here
+            // means the configured backend host has no `/auth/device` route —
+            // the anonymous-identity fallback itself is unavailable, so the
+            // app has NO way to obtain a stable owner id.
+            DiagnosticTrace.log("SESSION_DEVICE_AUTH_HTTP", "status=\(http.statusCode) endpointConfigured=\(BackendConfiguration.isEndpointConfigured ? "yes" : "no")")
             let code = try? JSONDecoder().decode(APIErrorPayloadDTO.self, from: data).error.code
             throw AuthenticatedAPIClientError.http(status: http.statusCode, code: code)
         }

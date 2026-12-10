@@ -57,3 +57,33 @@ enum SourceLanguageMode: String, CaseIterable, Codable, Sendable {
         }
     }
 }
+
+/// The language the WEARER asks Personal AI in on G2 — separate from
+/// `SourceLanguageMode`, which is the other person's language for Live
+/// Translation. On-device recognition is single-locale, so the question is
+/// recognized in exactly this one; stored memory is matched independently
+/// of it.
+enum PersonalAILanguage: String, CaseIterable, Codable, Sendable {
+    case uk
+    case en
+    case de
+    case pl
+
+    var displayLabel: String {
+        switch self {
+        case .uk: "UK"
+        case .en: "EN"
+        case .de: "DE"
+        case .pl: "PL"
+        }
+    }
+
+    var localeIdentifier: String {
+        switch self {
+        case .uk: "uk-UA"
+        case .en: "en-US"
+        case .de: "de-DE"
+        case .pl: "pl-PL"
+        }
+    }
+}

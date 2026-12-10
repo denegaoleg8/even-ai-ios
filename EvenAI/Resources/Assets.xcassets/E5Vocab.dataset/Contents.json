@@ -1,0 +1,12 @@
+{
+  "data" : [
+    {
+      "filename" : "vocab.json",
+      "idiom" : "universal"
+    }
+  ],
+  "info" : {
+    "author" : "xcode",
+    "version" : 1
+  }
+}

@@ -360,14 +360,18 @@ struct PersonalAIKnowledgeAdapterTests {
     /// embedding scorer exists in this repository — this test documents
     /// that fact so a future change to `PersonalAIContainer.live` is
     /// caught, not silently reverted to a false claim.
-    @Test("L (honesty): production still ships NoSemanticScorer at the retrieval layer — cross-language relevance is resolved by the LLM generation call, not a semantic scorer")
+    // F3 (JARVIS): production (`PersonalAIContainer.live`) now wires the
+    // bundled on-device semantic model; every other construction stays
+    // lexical (`NoSemanticScorer`) unless it asks for it.
+    @Test("L (honesty): only the live configuration wires the bundled semantic model; the default stays lexical")
     func productionSemanticScorerIsHonestlyStillInert() throws {
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent()
         let source = try String(
             contentsOf: root.appendingPathComponent("EvenAI/App/DI/PersonalAIContainer.swift"), encoding: .utf8
         )
-        #expect(source.contains("let semanticScorer: any SemanticMemoryScoring = NoSemanticScorer()"))
+        #expect(source.contains("make(cloudService: nil, environment: .notConfigured, semanticRetrieval: .bundledModelIfAvailable)"))
+        #expect(PersonalAIContainer.make(cloudService: nil, environment: .notConfigured).semanticIndexMaintainer == nil)
         #expect(!NoSemanticScorer().isActive)
     }
 

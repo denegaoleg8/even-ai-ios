@@ -6,12 +6,13 @@ import Observation
 /// constructed once in `EvenAIApp`, injected via `.environment(_:)`,
 /// outlives any screen.
 ///
-/// It owns the full Personal AI Chat turn:
-///   1. apply memory commands found in this message (`remember` / `from now
+/// It hosts the Personal AI Chat UI state and delegates every turn to its
+/// one `JarvisTurnPipeline` (`turnPipeline`), which:
+///   1. applies memory commands found in this message (`remember` / `from now
 ///      on` / `forget` / style) — the "explicit current instruction" tier,
-///   2. build personalization context (`PersonalAIContextBuilding`),
-///   3. generate a reply (`PersonalAIModelProviding`),
-///   4. persist history, then passively extract + merge durable memory.
+///   2. builds personalization context (`PersonalAIContextBuilding`),
+///   3. generates a reply (`PersonalAIModelProviding`),
+///   4. persists history, then passively extracts + merges durable memory.
 ///
 /// It also exposes `personalContext(for:message:recentTurns:)` — the
 /// **optional** seam a future G2 personalization step would call. Nothing in
@@ -75,8 +76,9 @@ final class PersonalAIService {
     private var hasCloudService: Bool { cloud?.cloudService != nil }
 
     private let store: any PersonalMemoryStore
+    /// Kept only for the nonisolated `personalContext(for:…)` seam below; the
+    /// turn pipeline holds this SAME instance for every Personal AI turn.
     private let contextBuilder: any PersonalAIContextBuilding
-    private let modelProvider: any PersonalAIModelProviding
     private let conversationStore: any PersonalAIConversationStore
     /// Photo Phase A/B — local image bytes, separate from `conversationStore`
     /// (which only ever holds `PersonalAIMessageAttachment` metadata). See
@@ -85,14 +87,18 @@ final class PersonalAIService {
     /// the attachment store directly, exactly like it never talks to
     /// `conversationStore` directly.
     private let attachmentStore: any PersonalAIAttachmentStoring
-    private let commandProcessor: MemoryCommandProcessor
-    private let extractor: any MemoryExtracting
-    private let merger: MemoryMerger
-    private let styleLearner: StyleProfileLearner
+    /// The ONE Personal AI turn path (commands → context → generation →
+    /// history → memory). Every surface that talks to Personal AI goes
+    /// through this instance: AI Chat via `send`, G2 statements via
+    /// `rememberG2Statement`. See `JarvisTurnPipeline`.
+    let turnPipeline: JarvisTurnPipeline
     /// Phase 2 cloud dependencies. `nil` for tests / previews that don't
     /// exercise sync — the whole Phase 1 chat + memory path works unchanged
     /// without it.
     private let cloud: PersonalAICloudBundle?
+    /// F3: asks the background semantic indexer to catch up with memory
+    /// (`nil` when no semantic model is wired — tests, previews).
+    private let semanticIndexNudge: (@Sendable () -> Void)?
 
     private(set) var conversationID: UUID?
 
@@ -109,18 +115,26 @@ final class PersonalAIService {
         extractor: any MemoryExtracting = HeuristicMemoryExtractor(),
         merger: MemoryMerger = MemoryMerger(),
         styleLearner: StyleProfileLearner = StyleProfileLearner(),
-        cloud: PersonalAICloudBundle? = nil
+        cloud: PersonalAICloudBundle? = nil,
+        semanticIndexNudge: (@Sendable () -> Void)? = nil
     ) {
+        let resolvedContextBuilder = contextBuilder ?? DefaultPersonalAIContextBuilder(store: store)
         self.store = store
-        self.contextBuilder = contextBuilder ?? DefaultPersonalAIContextBuilder(store: store)
-        self.modelProvider = modelProvider
+        self.contextBuilder = resolvedContextBuilder
         self.conversationStore = conversationStore
         self.attachmentStore = attachmentStore
-        self.commandProcessor = commandProcessor
-        self.extractor = extractor
-        self.merger = merger
-        self.styleLearner = styleLearner
+        self.turnPipeline = JarvisTurnPipeline(
+            store: store,
+            contextBuilder: resolvedContextBuilder,
+            modelProvider: modelProvider,
+            conversationStore: conversationStore,
+            commandProcessor: commandProcessor,
+            extractor: extractor,
+            merger: merger,
+            styleLearner: styleLearner
+        )
         self.cloud = cloud
+        self.semanticIndexNudge = semanticIndexNudge
         self.cloudEnvironment = cloud?.environment ?? .notConfigured
     }
 
@@ -794,7 +808,11 @@ final class PersonalAIService {
 
     // MARK: - Background sync trigger
 
+    /// Runs after every memory-changing path (send, G2, open, restore,
+    /// import). Also keeps the F3 semantic index current — independent of
+    /// cloud sync being on.
     private func triggerBackgroundSync() {
+        semanticIndexNudge?()
         guard let cloud, cloudSyncEnabled, cloud.ownerBox.ownerID != nil else { return }
         Task { [weak self] in
             guard let self else { return }
@@ -846,105 +864,182 @@ final class PersonalAIService {
         lastCommandNote = nil
         status = .thinking
 
-        let userMessage = PersonalAIChatMessage(
-            role: .user,
-            text: text,
-            eligibleForMemory: memoryEnabled && !conversationDoNotRemember,
-            attachments: attachments
-        )
-        messages.append(userMessage)
-        await conversationStore.append(userMessage, conversationID: conversationID)
-
-        // 1. Apply memory commands in this message (explicit current-instruction tier).
-        //    With memory globally disabled, nothing new is stored — a
-        //    command is acknowledged as ignored rather than silently saved.
-        //    Safe to run unconditionally even with empty text (a photo-only
-        //    turn) — every consumer here already treats "" as "no command".
-        if memoryEnabled {
-            let outcomes = await commandProcessor.process(
-                message: text,
+        // One Personal AI turn — commands, context, generation, history and
+        // memory all run inside `turnPipeline`. This service only mirrors
+        // the turn's observable state for the UI, at the same points it
+        // always did (user message shown before generation; reply shown
+        // and `.idle` before passive extraction).
+        // Cross-surface dialogue (JARVIS 3A.1): this conversation's own full
+        // history, plus what was said on G2 within the shared recent window
+        // — merged for the generator only. Nothing is copied between
+        // conversations and `messages` (the visible transcript) is untouched.
+        let history = await chatHistoryWithRecentG2(own: messages, conversationID: conversationID, now: Date())
+        let result = await turnPipeline.respond(
+            to: JarvisTurnInput(
+                text: text,
+                attachments: attachments,
+                surface: .personalChat,
                 conversationID: conversationID,
-                messageID: userMessage.id,
-                store: store
-            )
-            if let note = outcomes.last?.summary { lastCommandNote = note }
-        } else if !CommandInterpreter().interpret(text).isEmpty {
-            lastCommandNote = "Memory is off — nothing was saved."
-        }
-
-        // Phase B: an attached image is not understood by any provider yet
-        // — see this function's own doc comment. Text-based command
-        // processing above already ran; passive extraction/style-learning
-        // below still runs on whatever caption text came with the photo.
-        if !attachments.isEmpty {
-            let notice = HeuristicPersonalAIModelProvider.photoReceivedNotice(forMessageLanguage: text)
-            let assistantMessage = PersonalAIChatMessage(role: .assistant, text: notice)
-            messages.append(assistantMessage)
-            await conversationStore.append(assistantMessage, conversationID: conversationID)
-            status = .idle
-            if userMessage.eligibleForMemory {
-                await extractAndMerge(userMessage: userMessage, assistantMessage: assistantMessage, conversationID: conversationID)
-                await learnStyle(from: text)
+                history: history,
+                eligibleForMemory: memoryEnabled && !conversationDoNotRemember,
+                // A question about the user that lexical retrieval can't
+                // connect to a stored fact ("Скільки я зростом?" ↔ "Мій зріст
+                // 170 см") gets the same bounded fallback G2 questions have:
+                // the most recent notes, labelled unmatched, for the model to
+                // judge. General questions keep their memory-free prompt.
+                offersUnmatchedRecentNotes: PersonalQuestionShape.asksAboutOneself(text)
+            ),
+            isMemoryEnabled: { [unowned self] in self.memoryEnabled },
+            onEvent: { [unowned self] event in
+                switch event {
+                case .userMessageRecorded(let message):
+                    self.messages.append(message)
+                case .commandNote(let note):
+                    self.lastCommandNote = note
+                case .assistantMessageRecorded(let message):
+                    self.messages.append(message)
+                case .replyCompleted(let provider):
+                    if let provider { self.lastProvider = provider }
+                    self.status = .idle
+                case .generationFailed(let userFacingMessage):
+                    self.status = .failed(userFacingMessage)
+                }
             }
-            triggerBackgroundSync()
-            return
-        }
-
-        // 2. Build personalization context.
-        let context = await contextBuilder.buildContext(PersonalAIContextRequest(
-            surface: .personalChat,
-            userMessage: text,
-            recentConversation: recentConversationLines(),
-            conversationID: conversationID
-        ))
-
-        // 3. Generate.
-        do {
-            let result = try await modelProvider.generate(PersonalAIGenerationRequest(
-                personalContext: context,
-                messages: Array(messages.dropLast()),
-                userMessage: text
-            ))
-            let assistantMessage = PersonalAIChatMessage(role: .assistant, text: result.text)
-            messages.append(assistantMessage)
-            await conversationStore.append(assistantMessage, conversationID: conversationID)
-            lastProvider = result.provider
-            status = .idle
-
-            // Success-path diagnostic — content-free: which provider actually
-            // answered, whether memory was on, and the builder's own
-            // content-free trace (already just section names / counts, e.g.
-            // "retrieved=1/5", "knownProfile=1") — never user text, memory
-            // content, or the assembled system prompt. Lets a physical-device
-            // failure be distinguished as "nothing retrieved" vs "retrieved
-            // but the provider still didn't use it" without reading personal
-            // data.
-            DiagnosticTrace.log(
-                "PERSONAL_AI_CHAT",
-                "success messageID=\(userMessage.id) turnHash=\(DiagnosticTrace.safeHash(text)) turnLen=\(text.count) "
-                    + "provider=\(result.provider.rawValue) respHash=\(DiagnosticTrace.safeHash(result.text)) respLen=\(result.text.count) "
-                    + "ctxHash=\(DiagnosticTrace.safeHash(context.systemPromptText)) ctxLen=\(context.systemPromptText.count) "
-                    + "historyCount=\(max(0, messages.count - 2)) memoryEnabled=\(memoryEnabled ? "yes" : "no") "
-                    + "\(context.buildTrace.joined(separator: " "))"
-            )
-
-            // 4. Passive extraction — only for eligible turns. This runs
-            //    after the response is already visible (Phase 1 ordering),
-            //    and cloud sync fires only after extraction, so neither ever
-            //    delays the chat (§22/§24).
-            if userMessage.eligibleForMemory {
-                await extractAndMerge(userMessage: userMessage, assistantMessage: assistantMessage, conversationID: conversationID)
-                await learnStyle(from: text)
-            }
-            triggerBackgroundSync()
-        } catch let error as PersonalAIError {
-            status = .failed(error.userFacingMessage)
-            DiagnosticTrace.log("PERSONAL_AI_CHAT", "generationFailed turnHash=\(DiagnosticTrace.safeHash(text)) errorType=\(type(of: error))")
-        } catch {
-            status = .failed(PersonalAIError.generationFailed("\(type(of: error))").userFacingMessage)
-            DiagnosticTrace.log("PERSONAL_AI_CHAT", "generationFailed turnHash=\(DiagnosticTrace.safeHash(text)) errorType=\(type(of: error))")
-        }
+        )
+        if result.requestsBackgroundSync { triggerBackgroundSync() }
     }
+
+    /// Provenance conversation for statements the wearer made to Personal AI
+    /// on G2 — stable, so every G2-sourced record shares one source id and a
+    /// user could exclude/forget it as a unit like any AI Chat conversation.
+    static let g2ConversationID = UUID(uuidString: "6A2E0C1D-5E7B-4C2A-9F00-0000000000A2")!
+
+    /// **G2 → AI Chat.** A statement the wearer told Personal AI on G2 goes
+    /// through exactly the same memory pipeline as an AI Chat message —
+    /// commands first ("Запам'ятай: …"), then passive extraction + merge
+    /// (corrections supersede) — into the one shared store. Not added to the
+    /// visible chat transcript; it becomes retrievable memory. Never runs
+    /// with memory disabled.
+    func rememberG2Statement(_ rawText: String) async {
+        let processed = await turnPipeline.ingestStatement(
+            rawText,
+            conversationID: Self.g2ConversationID,
+            isMemoryEnabled: { [unowned self] in self.memoryEnabled }
+        )
+        if processed { triggerBackgroundSync() }
+    }
+
+    // MARK: - G2 Personal AI (JARVIS shared pipeline)
+
+    /// The shared recent-dialogue window across Personal AI surfaces: the
+    /// last 15 minutes, at most 8 messages. It bounds the G2 question's
+    /// whole history (G2 + AI Chat), and what AI Chat sees from G2 — so a
+    /// follow-up on either surface has its context, while a question asked
+    /// hours later doesn't carry stale turns.
+    static let g2HistoryWindow: TimeInterval = 15 * 60
+    static let g2HistoryLimit = 8
+    /// The title the G2 conversation shows under in AI Chat's history.
+    static let g2ConversationTitle = "Even G2"
+
+    /// The last `g2HistoryLimit` messages from within `g2HistoryWindow` of
+    /// `now`, oldest first.
+    static func g2History(_ messages: [PersonalAIChatMessage], now: Date) -> [PersonalAIChatMessage] {
+        let cutoff = now.addingTimeInterval(-g2HistoryWindow)
+        return Array(messages.filter { $0.timestamp >= cutoff }.suffix(g2HistoryLimit))
+    }
+
+    /// Two conversations' messages as one dialogue for a generator: ordered
+    /// by timestamp (ties keep `primary` first, each side keeping its own
+    /// order), each message id at most once. A read-only view — neither
+    /// conversation is changed.
+    static func mergedDialogue(_ primary: [PersonalAIChatMessage], _ secondary: [PersonalAIChatMessage]) -> [PersonalAIChatMessage] {
+        var seen = Set<UUID>()
+        let ordered = (primary.enumerated().map { (0, $0.offset, $0.element) }
+            + secondary.enumerated().map { (1, $0.offset, $0.element) })
+            .sorted { lhs, rhs in
+                if lhs.2.timestamp != rhs.2.timestamp { return lhs.2.timestamp < rhs.2.timestamp }
+                if lhs.0 != rhs.0 { return lhs.0 < rhs.0 }
+                return lhs.1 < rhs.1
+            }
+        return ordered.map(\.2).filter { seen.insert($0.id).inserted }
+    }
+
+    /// AI Chat's generator history: the conversation's own full history
+    /// (unchanged), plus the "Even G2" messages from the shared recent
+    /// window. When the open conversation IS "Even G2", it is just its own.
+    func chatHistoryWithRecentG2(own: [PersonalAIChatMessage], conversationID: UUID, now: Date) async -> [PersonalAIChatMessage] {
+        guard conversationID != Self.g2ConversationID else { return own }
+        let recentG2 = Self.g2History(await conversationStore.loadConversation(id: Self.g2ConversationID), now: now)
+        guard !recentG2.isEmpty else { return own }
+        return Self.mergedDialogue(own, recentG2)
+    }
+
+    /// A G2 question's history: "Even G2" plus the AI Chat conversation
+    /// currently open, merged, then bounded by the shared recent window.
+    /// AI Chat's side is only read when a chat conversation is already open
+    /// — never created or selected here.
+    func g2HistoryWithRecentChat(now: Date) async -> [PersonalAIChatMessage] {
+        let g2Messages = await conversationStore.loadConversation(id: Self.g2ConversationID)
+        var chatMessages: [PersonalAIChatMessage] = []
+        if let chatID = conversationID, chatID != Self.g2ConversationID {
+            chatMessages = await conversationStore.loadConversation(id: chatID)
+        }
+        return Self.g2History(Self.mergedDialogue(g2Messages, chatMessages), now: now)
+    }
+}
+
+extension PersonalAIService: PersonalAIQuestionAnswering {
+    /// **G2 → JARVIS.** A Personal AI question asked on G2 runs through the
+    /// SAME `turnPipeline` as AI Chat — same commands, context building,
+    /// generator + fallback, history and memory extraction — in its own
+    /// "Even G2" conversation (`g2ConversationID`), which is written WITHOUT
+    /// becoming AI Chat's current conversation. A statement told on G2 is
+    /// remembered by that turn's own extraction (no separate ingest).
+    func answerG2Question(_ rawText: String) async -> PersonalAIQuestionAnswer? {
+        let text = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return nil }
+        let conversationID = Self.g2ConversationID
+        let history = await g2HistoryWithRecentChat(now: Date())
+        let excluded = await store.isConversationExcluded(conversationID)
+
+        let result = await turnPipeline.respond(
+            to: JarvisTurnInput(
+                text: text,
+                surface: .personalChat,
+                conversationID: conversationID,
+                history: history,
+                eligibleForMemory: memoryEnabled && !excluded,
+                offersUnmatchedRecentNotes: true,
+                makesConversationCurrent: false,
+                source: .g2
+            ),
+            isMemoryEnabled: { [unowned self] in self.memoryEnabled }
+        )
+
+        await titleG2ConversationIfNeeded()
+        // AI Chat may have the "Even G2" conversation open — keep it in step.
+        if self.conversationID == conversationID {
+            messages = await conversationStore.loadConversation(id: conversationID)
+        }
+        if result.requestsBackgroundSync { triggerBackgroundSync() }
+
+        guard let assistant = result.assistantMessage, let provider = result.provider else { return nil }
+        let answer = assistant.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !answer.isEmpty else { return nil }
+        return PersonalAIQuestionAnswer(text: answer, provider: provider)
+    }
+
+    private func titleG2ConversationIfNeeded() async {
+        let all = await conversationStore.allConversations()
+        guard var record = all.first(where: { $0.id == Self.g2ConversationID }),
+              (record.title ?? "").isEmpty
+        else { return }
+        record.title = Self.g2ConversationTitle
+        await conversationStore.upsertConversation(record.touched())
+    }
+}
+
+extension PersonalAIService {
 
     // MARK: - Memory Center passthroughs
     //
@@ -1055,32 +1150,307 @@ final class PersonalAIService {
         ))
     }
 
+}
+
+// MARK: - JarvisTurnPipeline
+
+/// One Personal AI turn as the pipeline receives it — the same shape for
+/// every surface (AI Chat today; iPhone Voice and G2 questions next).
+struct JarvisTurnInput {
+    var text: String
+    var attachments: [PersonalAIMessageAttachment] = []
+    /// Passed to `PersonalAIContextRequest.surface` unchanged.
+    var surface: PersonalAISurface
+    var conversationID: UUID
+    /// The conversation before this turn, oldest first. The generator gets
+    /// all of it; context building gets the last 8 lines including this turn.
+    var history: [PersonalAIChatMessage]
+    /// Memory on and this conversation not marked "do not remember" — fixed
+    /// at the start of the turn, exactly as the user message records it.
+    var eligibleForMemory: Bool
+    /// Passed to `PersonalAIContextRequest.offersUnmatchedRecentNotes`. AI
+    /// Chat: `false` (unchanged). G2: `true`, as its Ask AI path always had.
+    var offersUnmatchedRecentNotes: Bool = false
+    /// Whether this turn's conversation becomes the one AI Chat reopens.
+    /// G2 writes into its own "Even G2" conversation with `false`.
+    var makesConversationCurrent: Bool = true
+    /// Which surface asked — diagnostics only.
+    var source: JarvisTurnSource = .chat
+}
+
+/// The surface a turn came from. Diagnostics only — it never changes how a
+/// turn is processed (that is what the other `JarvisTurnInput` fields are for).
+enum JarvisTurnSource: String, Sendable {
+    case chat
+    case g2
+}
+
+/// Observable moments of a turn, in the order they happen, so a surface can
+/// update its UI at the same points (user message visible before
+/// generation; reply visible and idle before passive extraction).
+enum JarvisTurnEvent {
+    case userMessageRecorded(PersonalAIChatMessage)
+    case commandNote(String)
+    case assistantMessageRecorded(PersonalAIChatMessage)
+    /// The reply is persisted; `provider` is `nil` when no model was asked
+    /// (a photo turn).
+    case replyCompleted(provider: PersonalAIGenerationResult.Provider?)
+    case generationFailed(userFacingMessage: String)
+}
+
+struct JarvisTurnResult {
+    var userMessage: PersonalAIChatMessage
+    /// `nil` when generation failed.
+    var assistantMessage: PersonalAIChatMessage?
+    var provider: PersonalAIGenerationResult.Provider?
+    /// Whether memory/history work happened that cloud sync should pick up.
+    var requestsBackgroundSync: Bool
+}
+
+/// **The one Personal AI turn path.** Explicit memory commands → context
+/// (`PersonalAIContextBuilding`) → generation (`PersonalAIModelProviding`,
+/// with its own fallback tiers) → conversation history → passive memory
+/// extraction + merge + style learning. AI Chat (`PersonalAIService.send`)
+/// and G2 statements (`PersonalAIService.rememberG2Statement`) both run
+/// through the single instance `PersonalAIService` owns, so there is exactly
+/// one implementation of each stage — and one write of each message and
+/// fact per turn.
+///
+/// Phase 1 of the JARVIS shared core: moved verbatim out of
+/// `PersonalAIService`, behaviour unchanged. iPhone Voice and G2 questions
+/// are expected to call `respond(to:…)` with their own `surface`.
+@MainActor
+final class JarvisTurnPipeline {
+    private let store: any PersonalMemoryStore
+    private let contextBuilder: any PersonalAIContextBuilding
+    private let modelProvider: any PersonalAIModelProviding
+    private let conversationStore: any PersonalAIConversationStore
+    private let commandProcessor: MemoryCommandProcessor
+    private let extractor: any MemoryExtracting
+    private let merger: MemoryMerger
+    private let styleLearner: StyleProfileLearner
+
+    init(
+        store: any PersonalMemoryStore,
+        contextBuilder: any PersonalAIContextBuilding,
+        modelProvider: any PersonalAIModelProviding,
+        conversationStore: any PersonalAIConversationStore,
+        commandProcessor: MemoryCommandProcessor,
+        extractor: any MemoryExtracting,
+        merger: MemoryMerger,
+        styleLearner: StyleProfileLearner
+    ) {
+        self.store = store
+        self.contextBuilder = contextBuilder
+        self.modelProvider = modelProvider
+        self.conversationStore = conversationStore
+        self.commandProcessor = commandProcessor
+        self.extractor = extractor
+        self.merger = merger
+        self.styleLearner = styleLearner
+    }
+
+    /// Runs one turn end to end. `isMemoryEnabled` is read at each point
+    /// the memory switch matters (commands, extraction), so a toggle during
+    /// generation is honoured exactly as before.
+    @discardableResult
+    func respond(
+        to input: JarvisTurnInput,
+        isMemoryEnabled: () -> Bool,
+        onEvent: (JarvisTurnEvent) -> Void = { _ in }
+    ) async -> JarvisTurnResult {
+        let text = input.text
+        let conversationID = input.conversationID
+
+        let userMessage = PersonalAIChatMessage(
+            role: .user,
+            text: text,
+            eligibleForMemory: input.eligibleForMemory,
+            attachments: input.attachments
+        )
+        onEvent(.userMessageRecorded(userMessage))
+        await conversationStore.append(userMessage, conversationID: conversationID, makeCurrent: input.makesConversationCurrent)
+
+        // 1. Apply memory commands in this message (explicit current-instruction tier).
+        //    With memory globally disabled, nothing new is stored — a
+        //    command is acknowledged as ignored rather than silently saved.
+        //    Safe to run unconditionally even with empty text (a photo-only
+        //    turn) — every consumer here already treats "" as "no command".
+        if isMemoryEnabled() {
+            let outcomes = await commandProcessor.process(
+                message: text,
+                conversationID: conversationID,
+                messageID: userMessage.id,
+                store: store
+            )
+            if let note = outcomes.last?.summary { onEvent(.commandNote(note)) }
+        } else if !CommandInterpreter().interpret(text).isEmpty {
+            onEvent(.commandNote("Memory is off — nothing was saved."))
+        }
+
+        // Phase B: an attached image is not understood by any provider yet.
+        // Text-based command processing above already ran; passive
+        // extraction/style-learning below still runs on whatever caption
+        // text came with the photo.
+        if !input.attachments.isEmpty {
+            let notice = HeuristicPersonalAIModelProvider.photoReceivedNotice(forMessageLanguage: text)
+            let assistantMessage = PersonalAIChatMessage(role: .assistant, text: notice)
+            onEvent(.assistantMessageRecorded(assistantMessage))
+            await conversationStore.append(assistantMessage, conversationID: conversationID, makeCurrent: input.makesConversationCurrent)
+            onEvent(.replyCompleted(provider: nil))
+            if userMessage.eligibleForMemory {
+                await extractAndMerge(userMessage: userMessage, assistantMessage: assistantMessage, conversationID: conversationID, memoryEnabled: isMemoryEnabled())
+                await learnStyle(from: text)
+            }
+            return JarvisTurnResult(userMessage: userMessage, assistantMessage: assistantMessage, provider: nil, requestsBackgroundSync: true)
+        }
+
+        // 2. Build personalization context.
+        let context = await contextBuilder.buildContext(PersonalAIContextRequest(
+            surface: input.surface,
+            userMessage: text,
+            recentConversation: Self.recentConversationLines(input.history + [userMessage]),
+            conversationID: conversationID,
+            offersUnmatchedRecentNotes: input.offersUnmatchedRecentNotes
+        ))
+
+        // 3. Generate. A personal fact stated in this message ("Я 170 см
+        //    ростом") is named to the generator so it acknowledges it — the
+        //    fact itself is still written once, by step 4, after the reply.
+        //    Only when step 4 will run with memory on: never "remembered"
+        //    for a conversation marked "do not remember" or memory off.
+        //    AI Chat only: G2 turns keep their own answer behaviour.
+        let statedPersonalFacts: [String]
+        if input.source == .chat, userMessage.eligibleForMemory, isMemoryEnabled(),
+           !(await store.excludedConversationIDs()).contains(conversationID),
+           let fact = HeuristicMemoryExtractor.statedPersonalFact(in: text) {
+            statedPersonalFacts = [fact]
+        } else {
+            statedPersonalFacts = []
+        }
+        do {
+            let result = try await modelProvider.generate(PersonalAIGenerationRequest(
+                personalContext: context,
+                messages: input.history,
+                userMessage: text,
+                statedPersonalFacts: statedPersonalFacts
+            ))
+            let assistantMessage = PersonalAIChatMessage(role: .assistant, text: result.text)
+            onEvent(.assistantMessageRecorded(assistantMessage))
+            await conversationStore.append(assistantMessage, conversationID: conversationID, makeCurrent: input.makesConversationCurrent)
+            onEvent(.replyCompleted(provider: result.provider))
+
+            // Success-path diagnostic — content-free: which provider actually
+            // answered, whether memory was on, and the builder's own
+            // content-free trace (already just section names / counts, e.g.
+            // "retrieved=1/5", "knownProfile=1") — never user text, memory
+            // content, or the assembled system prompt. Lets a physical-device
+            // failure be distinguished as "nothing retrieved" vs "retrieved
+            // but the provider still didn't use it" without reading personal
+            // data.
+            DiagnosticTrace.log(
+                Self.logTag(input.source),
+                "success messageID=\(userMessage.id) turnHash=\(DiagnosticTrace.safeHash(text)) turnLen=\(text.count) "
+                    + "provider=\(result.provider.rawValue) respHash=\(DiagnosticTrace.safeHash(result.text)) respLen=\(result.text.count) "
+                    + "ctxHash=\(DiagnosticTrace.safeHash(context.systemPromptText)) ctxLen=\(context.systemPromptText.count) "
+                    + "historyCount=\(input.history.count) memoryEnabled=\(isMemoryEnabled() ? "yes" : "no") "
+                    + "statedPersonalFacts=\(statedPersonalFacts.count) "
+                    + "factsToGenerator=\(context.relevantMemories.count) "
+                    + "\(context.buildTrace.joined(separator: " "))"
+            )
+
+            // 4. Passive extraction — only for eligible turns. This runs
+            //    after the response is already visible (Phase 1 ordering),
+            //    and cloud sync fires only after extraction, so neither ever
+            //    delays the chat (§22/§24).
+            if userMessage.eligibleForMemory {
+                await extractAndMerge(userMessage: userMessage, assistantMessage: assistantMessage, conversationID: conversationID, memoryEnabled: isMemoryEnabled())
+                await learnStyle(from: text)
+            }
+            return JarvisTurnResult(userMessage: userMessage, assistantMessage: assistantMessage, provider: result.provider, requestsBackgroundSync: true)
+        } catch let error as PersonalAIError {
+            onEvent(.generationFailed(userFacingMessage: error.userFacingMessage))
+            DiagnosticTrace.log(Self.logTag(input.source), "generationFailed turnHash=\(DiagnosticTrace.safeHash(text)) errorType=\(type(of: error))")
+        } catch {
+            onEvent(.generationFailed(userFacingMessage: PersonalAIError.generationFailed("\(type(of: error))").userFacingMessage))
+            DiagnosticTrace.log(Self.logTag(input.source), "generationFailed turnHash=\(DiagnosticTrace.safeHash(text)) errorType=\(type(of: error))")
+        }
+
+        // The user's message is already saved; what it says is still worth
+        // remembering when no reply could be generated for it.
+        guard userMessage.eligibleForMemory else {
+            return JarvisTurnResult(userMessage: userMessage, assistantMessage: nil, provider: nil, requestsBackgroundSync: false)
+        }
+        await extractAndMerge(userMessage: userMessage, assistantMessage: nil, conversationID: conversationID, memoryEnabled: isMemoryEnabled())
+        return JarvisTurnResult(userMessage: userMessage, assistantMessage: nil, provider: nil, requestsBackgroundSync: true)
+    }
+
+    /// A statement told to Personal AI outside a chat transcript (G2): the
+    /// same command + passive extraction + merge stages as a chat turn, into
+    /// the same store, under `conversationID` as provenance. No reply is
+    /// generated and nothing is added to conversation history. Skipped
+    /// entirely while memory is globally disabled. Returns whether the
+    /// statement was processed.
+    @discardableResult
+    func ingestStatement(_ rawText: String, conversationID: UUID, isMemoryEnabled: () -> Bool) async -> Bool {
+        let text = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return false }
+        guard await store.isMemoryEnabledGlobally() else {
+            AppLogger.personalAI.notice("G2_MEMORY_INGEST outcome=skipped reason=memoryDisabled")
+            return false
+        }
+        let message = PersonalAIChatMessage(conversationID: conversationID, role: .user, text: text, eligibleForMemory: true)
+        let before = await store.allMemories().count
+        _ = await commandProcessor.process(message: text, conversationID: conversationID, messageID: message.id, store: store)
+        await extractAndMerge(userMessage: message, assistantMessage: nil, conversationID: conversationID, memoryEnabled: isMemoryEnabled())
+        let after = await store.allMemories().count
+        DiagnosticTrace.log("G2_MEMORY_INGEST", "outcome=processed inputLen=\(text.count) recordsBefore=\(before) recordsAfter=\(after)")
+        AppLogger.personalAI.notice("G2_MEMORY_INGEST outcome=processed recordsBefore=\(before, privacy: .public) recordsAfter=\(after, privacy: .public)")
+        return true
+    }
+
     // MARK: - Internals
 
-    private func recentConversationLines() -> [String] {
+    /// AI Chat keeps its existing `PERSONAL_AI_CHAT` trace tag.
+    static func logTag(_ source: JarvisTurnSource) -> String {
+        switch source {
+        case .chat: return "PERSONAL_AI_CHAT"
+        case .g2: return "PERSONAL_AI_G2"
+        }
+    }
+
+    static func recentConversationLines(_ messages: [PersonalAIChatMessage]) -> [String] {
         messages.suffix(8).map { "\($0.role == .user ? "You" : "AI"): \($0.text)" }
     }
 
-    private func extractAndMerge(userMessage: PersonalAIChatMessage, assistantMessage: PersonalAIChatMessage, conversationID: UUID) async {
+    private func extractAndMerge(userMessage: PersonalAIChatMessage, assistantMessage: PersonalAIChatMessage?, conversationID: UUID, memoryEnabled: Bool) async {
         let exchange = PersonalAIExchange(
             conversationID: conversationID,
             surface: .personalChat,
             userText: userMessage.text,
-            assistantText: assistantMessage.text,
+            assistantText: assistantMessage?.text,
             userMessageID: userMessage.id,
-            assistantMessageID: assistantMessage.id
+            assistantMessageID: assistantMessage?.id
         )
         let existing = await store.allMemories()
         let excluded = await store.excludedConversationIDs()
-        let candidates = await extractor.extract(
+        var candidates = await extractor.extract(
             from: exchange,
             existing: existing,
             excludedConversationIDs: excluded,
             memoryEnabled: memoryEnabled
         )
+        // Nothing fact-shaped: keep the statement itself as searchable
+        // conversation context (see `HeuristicMemoryExtractor.archiveCandidate`)
+        // under the same memory-enabled / excluded-conversation rules.
+        if candidates.isEmpty, memoryEnabled, !excluded.contains(conversationID),
+           let archived = HeuristicMemoryExtractor.archiveCandidate(for: exchange) {
+            candidates.append(archived)
+        }
         #if DEBUG
         var mergeOutcomes: [String] = []
         var storeWrites = 0
+        var writtenIDs: [UUID] = []
         #endif
         for candidate in candidates {
             let current = await store.allMemories()
@@ -1092,6 +1462,13 @@ final class PersonalAIService {
             case .mergeInto: mergeOutcomes.append("mergeInto"); storeWrites += 1
             case .supersede: mergeOutcomes.append("supersede"); storeWrites += 1
             case .reject: mergeOutcomes.append("reject")
+            }
+            switch decision {
+            case .create(let record): writtenIDs.append(record.id)
+            case .duplicate(_, let refreshed): writtenIDs.append(refreshed.id)
+            case .mergeInto(_, let merged): writtenIDs.append(merged.id)
+            case .supersede(_, let newRecord): writtenIDs.append(newRecord.id)
+            case .reject: break
             }
             #endif
             switch decision {
@@ -1113,6 +1490,9 @@ final class PersonalAIService {
                 DiagnosticTrace.log("PERSONAL_AI_MEMORY", "candidate rejected: \(reason)")
             }
         }
+        // All builds, content-free: proves a Chat (or G2) statement produced a
+        // stored record — the first hop of "Chat fact → G2 answer".
+        AppLogger.personalAI.notice("PERSONAL_AI_MEMORY_EXTRACT source=\(conversationID == PersonalAIService.g2ConversationID ? "g2" : "chat", privacy: .public) candidates=\(candidates.count, privacy: .public) categories=\(candidates.map { $0.record.category.rawValue }.joined(separator: ","), privacy: .public)")
         #if DEBUG
         // PRODUCTION RUNTIME INVESTIGATION (diagnostic question 1: "Does the
         // persisted memory store contain an active memory record after the
@@ -1126,10 +1506,12 @@ final class PersonalAIService {
         DiagnosticTrace.log(
             "PERSONAL_AI_MEMORY_EXTRACT",
             "invoked=yes source=userTurn inputLen=\(userMessage.text.count) "
-                + "candidatesExtracted=\(candidates.count) merge=[\(mergeOutcomes.joined(separator: ","))] "
+                + "candidatesExtracted=\(candidates.count) categories=\(candidates.map { $0.record.category.rawValue }) merge=[\(mergeOutcomes.joined(separator: ","))] "
                 + "storeWriteAttempted=\(storeWrites > 0 ? "yes" : "no") storeWrites=\(storeWrites) "
                 + "totalMemoriesBefore=\(existing.count) totalMemoriesAfter=\(afterMemories.count) "
                 + "activeAfter=\(afterMemories.filter { $0.status == .active }.count) "
+                + "recordIDs=\(writtenIDs.map(\.uuidString)) "
+                + "inStoreAfterWrite=\(writtenIDs.allSatisfy { id in afterMemories.contains { $0.id == id } } ? "yes" : "no") "
                 + "storeID=\(ObjectIdentifier(store as AnyObject))"
         )
         #endif

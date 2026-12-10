@@ -204,11 +204,40 @@ struct HeuristicMemoryExtractor: MemoryExtracting {
         }
 
         let profileMarkers = ["my name is", "i live in", "i'm based in", "im based in", "i am based in",
-                              "i work as", "i'm a ", "im a ", "i am a ", "my role is", "my job is", "my timezone is",
+                              "i work as", "i'm a ", "im a ", "i am a ", "i'm an ", "im an ", "i am an ", "my role is", "my job is", "my timezone is",
+                              "ich arbeite als ", "ich bin von beruf ", "pracuję jako ", "pracuje jako ", "z zawodu jestem ",
                               "мене звати", "мене звуть", "я живу в", "я живу у", "я мешкаю в", "я мешкаю у",
                               "я працюю в ", "я працюю у ", "я працюю на посаді", "моя посада —", "моя посада -", "мій часовий пояс"]
         if profileMarkers.contains(where: l.contains) || ProfileQuestionDetector.statementCarriesProfileFact(text) {
             return PassiveFact(content: text, category: .profile, importance: 0.65, rationale: "durable self-fact")
+        }
+
+        // Age ("I am 50 years old", "Мені 50 років") and origin ("I'm from
+        // Ukraine") are single-valued self-facts. As `.profile` records a
+        // correction ("I am 49…" → "I am 50…") is superseded by
+        // `MemoryMerger`'s same-subject / different-number rule; as
+        // `.conversationArchive` (where they used to land) both values stayed
+        // active forever. A question never matches either shape.
+        // Height / weight ("Я 170 см ростом", "Мій зріст — 170 см", "I am
+        // 170 cm tall", "Ich wiege 80 kg") — single-valued body measurements
+        // about the user, `.profile` so a correction supersedes the old
+        // value (`MemoryMerger`). Checked before the general "my X is Y"
+        // shape, which used to file "Мій зріст 170 см" under preferences.
+        if PersonalSelfStatement.measurement(in: text) != nil {
+            return PassiveFact(content: text, category: .profile, importance: 0.65, rationale: "durable self-fact (measurement)")
+        }
+
+        // Occupation in its bare form ("Я юрист", "Я — лікарка", "Я за фахом
+        // юрист", "Я працюю юристом", "Я працював прокурором 10 років") and
+        // the user's family ("У мене двоє дітей", "У мене немає дітей",
+        // "I have two kids", "Ich habe zwei Kinder", "Mam dwoje dzieci").
+        if PersonalSelfStatement.statesOccupation(text) || PersonalSelfStatement.family(in: text) != nil {
+            return PassiveFact(content: text, category: .profile, importance: 0.65, rationale: "durable self-fact (occupation/family)")
+        }
+
+        if !text.hasSuffix("?"),
+           PersonalSelfStatement.ageValue(in: text) != nil || PersonalSelfStatement.statesOrigin(text) {
+            return PassiveFact(content: text, category: .profile, importance: 0.65, rationale: "durable self-fact (age/origin)")
         }
 
         let preferenceMarkers = ["i prefer ", "i always ", "i never ", "i can't stand ", "i hate ", "i love using ", "i'd rather ",
@@ -375,11 +404,55 @@ struct HeuristicMemoryExtractor: MemoryExtracting {
         guard !text.hasSuffix("?") else { return nil }
         let matches = copulaSubjectAndValue(in: text, subjects: ["мій", "моя", "моє", "мої"], dash: true) != nil
             || copulaSubjectAndValue(in: text, subjects: ["my", "our"], dash: false) != nil
+            || isUnseparatedPossessiveStatement(text)
         guard matches else { return nil }
         // The stored fact is always the ORIGINAL sentence exactly as the
         // user said it — never just the matched phrase/value fragment.
         return PassiveFact(content: text, category: .preferences, importance: 0.5, rationale: "general possessive-attribute statement")
     }
+
+    /// The SAME possessive self-statement with no separator at all — how
+    /// speech recognition delivers it (G2: "Мій зріст 170 см", no dash, no
+    /// punctuation) and how people often type it. Only the separator is
+    /// optional; every other guard of the separated form still applies:
+    /// anchored at the sentence start (optionally after one
+    /// `leadingUpdateConnectors` word), a possessive subject, at least two
+    /// words after it, no question word anywhere, and no relational noun
+    /// ("Мій друг …") in the subject. No topic nouns — any attribute
+    /// qualifies, exactly like the separated form.
+    static func isUnseparatedPossessiveStatement(_ text: String) -> Bool {
+        // Anchored like the separated form: the sentence itself must open
+        // with a word — a quoted/pasted sentence («…», "…") is not the
+        // user's own statement.
+        guard text.trimmingCharacters(in: .whitespacesAndNewlines).first?.isLetter == true else { return false }
+        let words = normalizedForCopula(text).lowercased()
+            .components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .filter { !$0.isEmpty }
+        var rest = words[...]
+        if let first = rest.first, leadingUpdateConnectors.contains(first) { rest = rest.dropFirst() }
+        guard let subject = rest.first, unseparatedPossessiveSubjects.contains(subject) else { return false }
+        let tail = Array(rest.dropFirst())
+        guard tail.count >= 2 else { return false }
+        guard !tail.contains(where: { questionWords.contains($0) }) else { return false }
+        let isRelational = tail.prefix(3).contains { word in
+            relationalSubjects.contains { word == $0 || (word.hasPrefix($0) && word.count - $0.count <= 3) }
+        }
+        return !isRelational
+    }
+
+    /// Ukrainian only: Ukrainian states "my X is Y" with NO verb ("Мій зріст
+    /// 170 см"), so the separator is the only copula marker — and speech
+    /// recognition drops it. English always says the verb ("My height is
+    /// 170 cm", already matched via " is "), so an English "my …" sentence
+    /// without it is a verb sentence, not this shape.
+    private static let unseparatedPossessiveSubjects: Set<String> = ["мій", "моя", "моє", "мої"]
+
+    /// A question spoken without "?" (speech recognition adds none) must
+    /// never read as a stated fact.
+    private static let questionWords: Set<String> = [
+        "що", "чому", "як", "коли", "де", "хто", "який", "яка", "яке", "які", "чи", "скільки", "навіщо", "куди", "звідки",
+        "what", "why", "how", "when", "where", "who", "which",
+    ]
 
     /// `dash`: Ukrainian favours the elliptical "—/–/-" copula ("Моє хобі
     /// — плавання"); English states the verb ("My hobby is swimming").
@@ -488,6 +561,15 @@ struct HeuristicMemoryExtractor: MemoryExtracting {
     static let monthHorizonMarkers = ["this month", "until the end of the month", "цього місяця", "до кінця місяця"]
 
     static func applyTemporalHeuristics(content: String, category: MemoryCategory, now: Date) -> (MemoryCategory, Date?) {
+        // A multi-sentence statement whose durable part has no time marker
+        // ("I'm working on project Aurora. Its goal is X. Right now it's in
+        // testing.") stays durable: one temporal sentence must not turn the
+        // whole statement into one-day working context. A single sentence,
+        // or one where every substantive sentence is time-scoped, is
+        // classified exactly as before.
+        if hasDurableSentence(content) {
+            return (category, nil)
+        }
         let l = content.lowercased()
         let calendar = Calendar.current
 
@@ -503,11 +585,125 @@ struct HeuristicMemoryExtractor: MemoryExtracting {
         return (category, nil)
     }
 
+    /// True when the content has more than one sentence and at least one
+    /// substantive sentence (not filler, three or more words) carries none
+    /// of the temporal markers above.
+    private static func hasDurableSentence(_ content: String) -> Bool {
+        let sentences = content
+            .components(separatedBy: CharacterSet(charactersIn: ".!?;\n"))
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+        guard sentences.count > 1 else { return false }
+        let allMarkers = shortHorizonMarkers + weekHorizonMarkers + monthHorizonMarkers
+        return sentences.contains { sentence in
+            let lower = sentence.lowercased()
+            let wordCount = lower.split(whereSeparator: { $0.isWhitespace }).count
+            return wordCount >= 3 && !isFiller(lower) && !allMarkers.contains(where: lower.contains)
+        }
+    }
+
+    // MARK: - Conversation archive (searchable context beyond extracted facts)
+
+    /// The shapes `durableFact` recognizes are a deliberately narrow allow-
+    /// list; most of what a user tells AI Chat — decisions and their
+    /// reasons, plans, opinions, background, project details — matches none
+    /// of them and would otherwise never become retrievable. Such a
+    /// statement is kept as a `.conversationArchive` record: the user's own
+    /// words with their source conversation/message, retrieved like any
+    /// other memory (lexically, with recency) and rendered by the context
+    /// builder as a past-conversation excerpt — never as a known fact.
+    ///
+    /// Called only after fact extraction produced nothing. Never archives a
+    /// question, a memory command, filler, a secret, a retraction, a
+    /// present-moment-only statement, or a fragment too short to carry
+    /// context; memory-disabled and excluded conversations are
+    /// rejected by the caller's own `extract` gates.
+    static func archiveCandidate(for exchange: PersonalAIExchange) -> MemoryCandidate? {
+        let text = exchange.userText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = CommandInterpreter.normalize(text.lowercased())
+        guard text.count >= 12,
+              lower.split(whereSeparator: { $0.isWhitespace }).count >= 3,
+              !isFiller(lower),
+              !isQuestion(lower),
+              !SecretDetector.containsSecret(text),
+              !retractionMarkers.contains(where: lower.contains),
+              !isMomentaryOnly(lower),
+              CommandInterpreter().interpret(text).isEmpty
+        else { return nil }
+        return MemoryCandidate(
+            record: MemoryRecord(
+                category: .conversationArchive,
+                scope: .global,
+                canonicalContent: text,
+                entities: entities(in: text),
+                createdAt: exchange.timestamp,
+                updatedAt: exchange.timestamp,
+                confidence: 0.4,
+                importance: 0.3,
+                userConfirmed: false,
+                sourceConversationIDs: [exchange.conversationID],
+                sourceMessageIDs: exchange.userMessageID.map { [$0] } ?? []
+            ),
+            rationale: "conversation archive (no fact shape)",
+            salience: 0.3
+        )
+    }
+
+    /// "Капучино більше не моя улюблена кава." retracts an earlier fact.
+    /// There is no retraction lifecycle yet, so archiving it would only put
+    /// the retracted value back into context — left out instead.
+    private static let retractionMarkers = ["більше не", "вже не", "no longer", "not anymore", "nicht mehr", "już nie"]
+
+    /// "Зараз я п'ю капучино." — a present-moment state with nothing
+    /// lasting in it; the temporal path above owns such statements.
+    private static func isMomentaryOnly(_ lower: String) -> Bool {
+        shortHorizonMarkers.contains(where: lower.contains) && !hasDurableSentence(lower)
+    }
+
+    /// A question asks for context; it never adds any. "?"-terminated, or
+    /// opening with an interrogative word (EN/UK/DE/PL — STT output often
+    /// has no punctuation).
+    private static let interrogativeStarters = [
+        "what", "why", "how", "when", "where", "who", "which", "do ", "does ", "did ", "is ", "are ", "can ", "could ",
+        "що", "чому", "як", "коли", "де", "хто", "який", "яка", "яке", "які", "чи", "скільки", "навіщо", "куди", "звідки",
+        "was ", "warum", "wie ", "wann", "wo ", "wer ", "welche",
+        "co ", "czy", "jak ", "kiedy", "gdzie", "kto",
+    ]
+    private static func isQuestion(_ lower: String) -> Bool {
+        if lower.hasSuffix("?") || PersonalQuestionShape.opensWithQuestionWord(lower) { return true }
+        let firstWord = lower.split(whereSeparator: { $0.isWhitespace || $0.isPunctuation }).first.map(String.init) ?? ""
+        return interrogativeStarters.contains { starter in
+            starter.hasSuffix(" ") ? lower.hasPrefix(starter) : firstWord == starter
+        }
+    }
+
     // MARK: - Text shaping
 
     /// Light first-person → declarative rewrite so a memory reads correctly
     /// with no surrounding context. Deliberately conservative — it never
     /// invents facts, just tidies phrasing.
+    /// A personal fact the user just STATED in this message ("Я 170 см
+    /// ростом", "Мені 50 років", "Моє хобі — плавання") — the canonical text
+    /// passive extraction will store, or `nil`. Pure: same gates and same
+    /// `durableFact` shapes as `evaluate`'s passive branch, no store access.
+    /// Lets the turn pipeline tell the reply generator about the fact BEFORE
+    /// the reply is written; the write itself still happens once, after the
+    /// reply, in the extraction stage. Only short, single-statement personal
+    /// facts (`.profile`, `.preferences`) — a project decision or a dated
+    /// event inside a longer message keeps its ordinary reply.
+    static func statedPersonalFact(in text: String) -> String? {
+        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard t.count >= 4, t.count <= 140, !t.hasSuffix("?"),
+              !SecretDetector.containsSecret(t),
+              CommandInterpreter().interpret(t).isEmpty,
+              let fact = durableFact(in: t),
+              [.profile, .preferences].contains(fact.category)
+        else { return nil }
+        let (category, _) = applyTemporalHeuristics(content: fact.content, category: fact.category, now: .now)
+        guard [.profile, .preferences].contains(category) else { return nil }
+        return canonicalize(fact.content)
+    }
+
     static func canonicalize(_ text: String) -> String {
         var t = text.trimmingCharacters(in: CharacterSet(charactersIn: " .,!?;:"))
         if t.lowercased().hasPrefix("that ") { t = String(t.dropFirst(5)) }
@@ -536,4 +732,369 @@ struct HeuristicMemoryExtractor: MemoryExtracting {
         }
         return Array(found).sorted()
     }
+}
+
+// MARK: - Single-valued self-statements (age / origin)
+
+/// Deterministic parsers for two self-facts that people are asked about
+/// constantly in a first conversation — age and origin — shared by
+/// `HeuristicMemoryExtractor.durableFact` (classifies them `.profile`, so a
+/// correction supersedes the old value) and `G2ListenerAnswerComposer`
+/// (answers "How old are you?" from "I turned 50 this year" in EN/DE/PL/UK
+/// with no language model). First-person statements only; never a question.
+enum PersonalSelfStatement {
+
+    /// The stated age, or `nil`. Values outside 1…120 are rejected so a
+    /// stray number ("I am 300 km away") never becomes an age.
+    static func ageValue(in text: String) -> Int? {
+        let l = CommandInterpreter.normalize(text.lowercased())
+        for pattern in agePatterns {
+            guard let regex = try? NSRegularExpression(pattern: pattern),
+                  let match = regex.firstMatch(in: l, range: NSRange(l.startIndex..., in: l)),
+                  match.numberOfRanges > 1,
+                  let range = Range(match.range(at: 1), in: l),
+                  let value = Int(l[range]), (1...120).contains(value)
+            else { continue }
+            return value
+        }
+        return nil
+    }
+
+    private static let agePatterns: [String] = [
+        #"\b(\d{1,3})\s*(?:years?|yrs?)[\s-]*old\b"#,
+        #"\bi(?:'m| am)\s+(\d{1,3})\s*(?:[.!,]|$)"#,
+        #"\b(?:i\s+)?turned\s+(\d{1,3})\b"#,
+        #"\bmy age is\s+(\d{1,3})\b"#,
+        #"мені\s+(?:вже\s+|уже\s+)?(\d{1,3})\s*(?:рік|роки|років)?(?:\s|[.!,]|$)"#,
+        #"(?:мені\s+)?виповнилос[яь]\s+(\d{1,3})\b"#,
+        #"\b(\d{1,3})\s*jahre\s+alt\b"#,
+        #"\bich bin\s+(\d{1,3})\s*(?:[.!,]|$)"#,
+        #"\b(?:ich bin\s+)?(\d{1,3})\s+geworden\b"#,
+        #"\bmam\s+(\d{1,3})\s*(?:lat|lata|rok)\b"#,
+        #"\bskończył[ae]m\s+(\d{1,3})\b"#,
+    ]
+
+    /// `true` for "I'm from Ukraine", "Я з України", "Ich komme aus …",
+    /// "Jestem z Polski" — a stated origin, not a travel plan.
+    static func statesOrigin(_ text: String) -> Bool {
+        let l = CommandInterpreter.normalize(text.lowercased())
+        return originMarkers.contains { l.hasPrefix($0) || l.contains(" " + $0) || l.contains(", " + $0) }
+    }
+
+    // MARK: Occupation ("Я юрист")
+
+    /// `true` for a Ukrainian statement of the user's own occupation:
+    /// "Я юрист", "Я — лікарка", "Я за фахом юрист", "Я за професією
+    /// вчителька", "Я працюю юристом", "Я працювала вчителькою 20 років",
+    /// "Тепер я працюю менеджером". Anchored at the sentence start; never a
+    /// question or a negation ("Я не юрист"). Bare "Я <word>" counts only for
+    /// a bounded list of occupation stems — "Я втомився", "Я тут", "Я вдома"
+    /// are not facts; after "працюю/працював(ла)" any noun in the
+    /// instrumental case qualifies ("Я працюю кур'єром").
+    static func statesOccupation(_ text: String) -> Bool {
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).hasSuffix("?") else { return false }
+        let words = CommandInterpreter.normalize(text.lowercased())
+            .components(separatedBy: CharacterSet.letters.union(CharacterSet(charactersIn: "'")).inverted)
+            .filter { !$0.isEmpty }
+        var rest = words[...]
+        if let first = rest.first, ["тепер", "зараз", "відтепер", "взагалі"].contains(first) { rest = rest.dropFirst() }
+        guard rest.first == "я" else { return false }
+        rest = rest.dropFirst()
+        if rest.first == "за", let kind = rest.dropFirst().first, ["фахом", "професією", "освітою", "спеціальністю"].contains(kind) {
+            rest = rest.dropFirst(2)
+            return rest.first.map(isOccupationWord) ?? false
+        }
+        if let verb = rest.first, ["працюю", "працював", "працювала", "працювали"].contains(verb) {
+            guard let noun = rest.dropFirst().first, !notOccupationInstrumentals.contains(noun) else { return false }
+            return isOccupationWord(noun) || ["ом", "ем", "єм", "ою", "ею", "єю"].contains(where: noun.hasSuffix) && noun.count >= 5
+        }
+        return rest.first.map(isOccupationWord) ?? false
+    }
+
+    private static func isOccupationWord(_ word: String) -> Bool {
+        occupationStems.contains { word.hasPrefix($0) && word.count - $0.count <= 4 }
+    }
+
+    /// Adverbs / pronouns that end like an instrumental noun ("Я працюю
+    /// разом з Іваном", "Я працюю потім").
+    private static let notOccupationInstrumentals: Set<String> = ["разом", "потім", "тим", "цим", "одним", "самим", "кожним", "цілим", "вечором", "ранком", "днем", "нічним"]
+
+    private static let occupationStems: [String] = [
+        "юрист", "адвокат", "прокурор", "суддя", "судд", "нотаріус", "слідч", "лікар", "медсестр", "медбрат", "стоматолог",
+        "хірург", "психолог", "психотерапевт", "фармацевт", "ветеринар", "вчител", "учител", "викладач", "професор",
+        "науков", "дослідник", "інженер", "програміст", "розробник", "тестувальник", "девелопер", "дизайнер", "архітектор",
+        "бухгалтер", "економіст", "фінансист", "аналітик", "аудитор", "банкір", "менеджер", "директор", "підприємець",
+        "бізнесмен", "маркетолог", "журналіст", "редактор", "письменни", "перекладач", "фотограф", "художни", "музикант",
+        "актор", "актрис", "кухар", "офіціант", "водій", "пілот", "військов", "офіцер", "поліцейськ", "пожежник",
+        "будівельник", "електрик", "механік", "сантехнік", "фермер", "продав", "консультант", "студент", "школяр",
+        "пенсіонер", "тренер", "спортсмен", "кур'єр", "логіст", "адміністратор", "секретар", "рієлтор", "агроном",
+    ]
+
+    // MARK: Family ("У мене двоє дітей")
+
+    /// Which relatives a statement is about — the subject of a single-valued
+    /// family fact ("how many children I have").
+    enum Family: String, Sendable { case children, sons, daughters, grandchildren, brothers, sisters, siblings }
+
+    /// The user's own family composition: "У мене двоє дітей", "У мене є
+    /// син", "У мене немає дітей", "Я маю двох доньок", "I have two kids",
+    /// "I don't have children", "Ich habe zwei Kinder", "Mam dwoje dzieci",
+    /// "Nie mam rodzeństwa". Anchored at the sentence start; never a
+    /// question, never another person's family ("У мого брата двоє дітей").
+    static func family(in text: String) -> Family? {
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).hasSuffix("?") else { return nil }
+        let l = CommandInterpreter.normalize(text.lowercased()).trimmingCharacters(in: .whitespaces)
+        for (pattern, groups, exact) in familyPatterns {
+            guard let regex = try? NSRegularExpression(pattern: pattern),
+                  let match = regex.firstMatch(in: l, range: NSRange(l.startIndex..., in: l)),
+                  let range = Range(match.range(at: 1), in: l)
+            else { continue }
+            let noun = String(l[range])
+            let group = groups.first { entry in
+                entry.1.contains { exact ? noun == $0 : noun.hasPrefix($0) }
+            }
+            if let group { return group.0 }
+        }
+        return nil
+    }
+
+    /// After the relative: end of sentence, punctuation, or a conjunction —
+    /// "У мене двоє дітей і собака", never "У мене син захворів".
+    private static let end = #"(?=\s*$|\s*[.,!;:—–-]|\s+(?:і|та|й|а|але|and|but|und|aber|i|oraz|ale)\s)"#
+    private static let ukCount = #"(?:\d{1,2}|один|одна|одне|одного|одну|двоє|троє|четверо|п'ятеро|шестеро|двох|трьох|чотирьох|п'ятьох|два|дві|три|чотири|п'ять|багато|кілька)"#
+    private static let ukFamily: [(Family, [String])] = [
+        (.children, ["діт", "дитин", "дітк", "діток"]), (.sons, ["син"]), (.daughters, ["дочк", "дочок", "доньк", "доньок", "дочір"]),
+        (.grandchildren, ["онук", "онуч"]), (.brothers, ["брат"]), (.sisters, ["сестр", "сестер"]),
+    ]
+    /// English / German: whole words only ("kid" never matches "kidney").
+    private static let enFamily: [(Family, [String])] = [
+        (.grandchildren, ["grandchild", "grandchildren", "grandkid", "grandkids", "grandson", "grandsons", "granddaughter", "granddaughters"]),
+        (.children, ["kid", "kids", "child", "children"]), (.sons, ["son", "sons"]), (.daughters, ["daughter", "daughters"]),
+        (.brothers, ["brother", "brothers"]), (.sisters, ["sister", "sisters"]), (.siblings, ["sibling", "siblings"]),
+    ]
+    private static let deFamily: [(Family, [String])] = [
+        (.grandchildren, ["enkel", "enkelkind", "enkelkinder", "enkelin", "enkelinnen"]), (.children, ["kind", "kinder"]),
+        (.sons, ["sohn", "söhne"]), (.daughters, ["tochter", "töchter"]),
+        (.brothers, ["bruder", "brüder"]), (.sisters, ["schwester", "schwestern"]), (.siblings, ["geschwister"]),
+    ]
+    private static let plFamily: [(Family, [String])] = [
+        (.children, ["dzieci", "dziecko", "dzieciak"]), (.sons, ["syn"]), (.daughters, ["córk", "córek"]), (.grandchildren, ["wnu"]),
+        (.brothers, ["brat", "braci"]), (.sisters, ["siostr", "sióstr"]), (.siblings, ["rodzeństw"]),
+    ]
+    private static let familyPatterns: [(String, [(Family, [String])], Bool)] = [
+        (#"^(?:(?:тепер|зараз)\s+)?(?:у|в)\s+мене\s+(?:є\s+|немає\s+|нема\s+|вже\s+)?(?:"# + ukCount + #"\s+)?(?:маленьк\w+\s+|доросл\w+\s+|молодш\w+\s+|старш\w+\s+)?([а-яіїєґ']+)"# + end, ukFamily, false),
+        (#"^(?:(?:тепер|зараз)\s+)?я\s+(?:не\s+)?маю\s+(?:"# + ukCount + #"\s+)?(?:маленьк\w+\s+|доросл\w+\s+|молодш\w+\s+|старш\w+\s+)?([а-яіїєґ']+)"# + end, ukFamily, false),
+        (#"^(?:i\s+have|i've\s+got|ive\s+got|i\s+got|i\s+don't\s+have|i\s+do\s+not\s+have|i\s+dont\s+have)\s+(?:no\s+|a\s+|an\s+|one\s+|two\s+|three\s+|four\s+|five\s+|six\s+|any\s+|\d{1,2}\s+)?(?:little\s+|young\s+|grown\s+|older\s+|younger\s+|small\s+)?([a-z]+)"# + end, enFamily, true),
+        (#"^ich\s+habe\s+(?:keine?n?\s+|eine?n?\s+|zwei\s+|drei\s+|vier\s+|fünf\s+|\d{1,2}\s+)?(?:kleine?n?\s+|erwachsene?n?\s+|jüngere?n?\s+|ältere?n?\s+)?([a-zäöüß]+)"# + end, deFamily, true),
+        (#"^(?:nie\s+)?mam\s+(?:jedno|jednego|jedną|dwoje|troje|czworo|pięcioro|dwóch|dwie|dwa|trzy|cztery|\d{1,2})?\s*(?:małe\s+|dorosłe\s+|młodszego\s+|starszego\s+|młodszą\s+|starszą\s+)?([a-ząćęłńóśźż]+)"# + end, plFamily, false),
+    ]
+
+    /// Single-valued self-facts: a newer statement of the same kind replaces
+    /// the older one however either was phrased (`MemoryMerger`). Occupation
+    /// is deliberately NOT one — a person may hold two roles.
+    static func singleValuedKind(in text: String) -> String? {
+        if let m = measurement(in: text) { return "measurement.\(m.rawValue)" }
+        if let f = family(in: text) { return "family.\(f.rawValue)" }
+        return nil
+    }
+
+    // MARK: Recall — family questions, second-person restatement
+
+    /// Which relatives a first-person question asks about — "Скільки в мене
+    /// дітей?", "Чи є в мене діти?", "Do I have kids?", "How many children do
+    /// I have?", "Habe ich Kinder?", "Ile mam dzieci?" → children (a son or a
+    /// daughter answers a question about children too). `nil` for "Do you
+    /// have kids?" (the other person asking the wearer) or another person's
+    /// family ("Скільки дітей у брата?").
+    static func askedFamily(in question: String) -> Set<Family>? {
+        let l = CommandInterpreter.normalize(question.lowercased()).trimmingCharacters(in: .whitespaces)
+        let words = l.components(separatedBy: CharacterSet.letters.union(CharacterSet(charactersIn: "'")).inverted).filter { !$0.isEmpty }
+        let isQuestion = l.hasSuffix("?") || ["скільки", "чи", "how", "do", "have", "wie", "habe", "hab", "ile", "czy"].contains(words.first ?? "")
+        guard isQuestion else { return nil }
+        let firstPerson = [" у мене ", " в мене ", " я маю ", " маю я ", " do i have ", " have i got ", " have i ", " habe ich ", " hab ich ", " mam "]
+            .contains { (" " + words.joined(separator: " ") + " ").contains($0) }
+        guard firstPerson else { return nil }
+        var asked: Family?
+        for word in words {
+            let groups: [(Family, [String], Bool)] = ukFamily.map { ($0.0, $0.1, false) } + plFamily.map { ($0.0, $0.1, false) }
+                + enFamily.map { ($0.0, $0.1, true) } + deFamily.map { ($0.0, $0.1, true) }
+            if let hit = groups.first(where: { g in g.1.contains { g.2 ? word == $0 : word.hasPrefix($0) } }) {
+                asked = hit.0
+                break
+            }
+        }
+        guard let asked else { return nil }
+        return asked == .children ? [.children, .sons, .daughters] : [asked]
+    }
+
+    /// A first-person occupation statement in any supported language —
+    /// `statesOccupation` (Ukrainian) or one opening with an occupation
+    /// marker ("I'm an engineer", "Ich arbeite als Anwalt", "Pracuję jako
+    /// prawnik").
+    static func isOccupationStatement(_ text: String) -> Bool {
+        if statesOccupation(text) { return true }
+        let l = CommandInterpreter.normalize(text.lowercased()).trimmingCharacters(in: .whitespaces)
+        return ["i'm a ", "i'm an ", "i am a ", "i am an ", "i work as ", "ich arbeite als ", "ich bin von beruf ",
+                "pracuję jako ", "pracuje jako ", "z zawodu jestem "].contains(where: l.hasPrefix)
+    }
+
+    /// The stored first-person statement said back to the user — "Я юрист."
+    /// → "Ти юрист.", "Я працюю юристом." → "Ти працюєш юристом.", "У мене
+    /// двоє дітей." → "У тебе двоє дітей.", "I have two kids." → "You have
+    /// two kids.", "Ich habe zwei Kinder." → "Du hast zwei Kinder.", "Mam
+    /// dwoje dzieci." → "Masz dwoje dzieci." Only the anchored opening is
+    /// rewritten — the rest is the user's own words. `nil` when the
+    /// statement opens with none of these (callers then quote it).
+    static func restatedToUser(_ content: String) -> (text: String, language: HeuristicPersonalAIModelProvider.ResponseLanguage)? {
+        let trimmed = content.trimmingCharacters(in: .whitespaces)
+        let normalized = CommandInterpreter.normalize(trimmed)
+        let lower = normalized.lowercased()
+        let rules: [(String, String, HeuristicPersonalAIModelProvider.ResponseLanguage)] = [
+            ("тепер у мене ", "Тепер у тебе ", .uk), ("тепер в мене ", "Тепер у тебе ", .uk), ("у мене ", "У тебе ", .uk), ("в мене ", "У тебе ", .uk),
+            ("я не маю ", "Ти не маєш ", .uk), ("я маю ", "Ти маєш ", .uk),
+            ("тепер я працюю ", "Тепер ти працюєш ", .uk), ("зараз я працюю ", "Зараз ти працюєш ", .uk), ("я працюю ", "Ти працюєш ", .uk),
+            ("я працював ", "Ти працював ", .uk), ("я працювала ", "Ти працювала ", .uk), ("я ", "Ти ", .uk),
+            ("i don't have ", "You don't have ", .en), ("i do not have ", "You do not have ", .en), ("i've got ", "You've got ", .en),
+            ("i have ", "You have ", .en), ("i'm ", "You're ", .en), ("i am ", "You are ", .en), ("i work as ", "You work as ", .en),
+            ("ich habe ", "Du hast ", .de), ("ich arbeite als ", "Du arbeitest als ", .de), ("ich bin von beruf ", "Du bist von Beruf ", .de),
+            ("nie mam ", "Nie masz ", .pl), ("mam ", "Masz ", .pl), ("pracuję jako ", "Pracujesz jako ", .pl), ("pracuje jako ", "Pracujesz jako ", .pl),
+            ("z zawodu jestem ", "Z zawodu jesteś ", .pl),
+        ]
+        for (prefix, replacement, language) in rules where lower.hasPrefix(prefix) {
+            var rest = String(normalized.dropFirst(prefix.count))
+            if !".!".contains(rest.last ?? " ") { rest += "." }
+            return (replacement + rest, language)
+        }
+        return nil
+    }
+
+    /// Which kind of self-fact a statement is — age, origin, occupation,
+    /// family, measurement — or `nil`. Two statements of DIFFERENT kinds are
+    /// never an update of one another ("Я працював прокурором 10 років" must
+    /// not supersede "Мені 50 років" just because both say "років").
+    static func selfFactKind(in text: String) -> String? {
+        if let kind = singleValuedKind(in: text) { return kind }
+        if ageValue(in: text) != nil { return "age" }
+        if statesOccupation(text) { return "occupation" }
+        if statesOrigin(text) { return "origin" }
+        return nil
+    }
+
+    /// A body measurement the user states about themself.
+    enum Measurement: String, Sendable { case height, weight }
+
+    /// `.height` for "Я 170 см ростом", "Я ростом 170 см", "Мій зріст — 170
+    /// см", "У мене зріст 170", "I am 170 cm tall", "My height is 170",
+    /// "Ich bin 170 cm groß", "Mam 170 cm wzrostu"; `.weight` for "Я важу
+    /// 80 кг", "I weigh 80 kg", "Ich wiege 80 kg", "Ważę 80 kg". Never a
+    /// question, never another person's measurement ("Мій брат має зріст
+    /// 180 см"), always with a 2–3 digit value.
+    static func measurement(in text: String) -> Measurement? {
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).hasSuffix("?"),
+              !MemorySubject.isAboutSomeoneElse(text)
+        else { return nil }
+        let l = CommandInterpreter.normalize(text.lowercased())
+        func matches(_ patterns: [String]) -> Bool {
+            patterns.contains { pattern in
+                guard let regex = try? NSRegularExpression(pattern: pattern) else { return false }
+                return regex.firstMatch(in: l, range: NSRange(l.startIndex..., in: l)) != nil
+            }
+        }
+        if matches(heightPatterns) { return .height }
+        if matches(weightPatterns) { return .weight }
+        return nil
+    }
+
+    /// The measurement a question asks about the user themself — "Якого
+    /// я зросту?", "Який у мене зріст?", "How tall am I?", "Wie groß bin
+    /// ich?", "Ile mam wzrostu?" → `.height`; "Скільки я важу?", "How much
+    /// do I weigh?", "Wie viel wiege ich?", "Ile ważę?" → `.weight`. Never
+    /// a second-person question ("How tall are you?" is the other person
+    /// asking the wearer — Live Assistant's business).
+    static func askedMeasurement(in question: String) -> Measurement? {
+        let l = CommandInterpreter.normalize(question.lowercased())
+        func matches(_ patterns: [String]) -> Bool {
+            patterns.contains { pattern in
+                guard let regex = try? NSRegularExpression(pattern: pattern) else { return false }
+                return regex.firstMatch(in: l, range: NSRange(l.startIndex..., in: l)) != nil
+            }
+        }
+        if matches(heightQuestions) { return .height }
+        if matches(weightQuestions) { return .weight }
+        return nil
+    }
+
+    private static let heightQuestions: [String] = [
+        #"(?:^|[\s,.])якого\s+я\s+(?:зросту|росту)"#,
+        #"(?:^|[\s,.])я\s+якого\s+(?:зросту|росту)"#,
+        #"(?:^|[\s,.])(?:який|яким\s+є)\s+(?:у\s+мене\s+|в\s+мене\s+|мій\s+)?(?:зріст|ріст)"#,
+        #"(?:^|[\s,.])(?:скільки|який)\s+(?:у\s+мене|в\s+мене)\s+(?:зросту|зріст|ріст)"#,
+        #"(?:^|[\s,.])(?:мій|у\s+мене|в\s+мене)\s+(?:зріст|ріст)\s*\?"#,
+        #"\bhow\s+tall\s+am\s+i\b"#,
+        #"\bwhat(?:'s|\s+is)\s+my\s+height\b"#,
+        #"\bwie\s+groß\s+bin\s+ich\b"#,
+        #"\bwas\s+ist\s+meine\s+(?:körper)?größe\b"#,
+        #"\bile\s+mam\s+wzrostu\b"#,
+        #"\bjaki\s+(?:jest\s+)?mój\s+wzrost\b"#,
+        #"\bjakiego\s+jestem\s+wzrostu\b"#,
+    ]
+    private static let weightQuestions: [String] = [
+        #"(?:^|[\s,.])скільки\s+я\s+важу"#,
+        #"(?:^|[\s,.])яка\s+(?:у\s+мене\s+|в\s+мене\s+|моя\s+)?вага"#,
+        #"\bhow\s+much\s+do\s+i\s+weigh\b"#,
+        #"\bwhat(?:'s|\s+is)\s+my\s+weight\b"#,
+        #"\bwie\s*viel\s+wiege\s+ich\b"#,
+        #"\bwas\s+ist\s+mein\s+gewicht\b"#,
+        #"(?:^|[\s,.])ile\s+ważę"#,
+        #"\bjaka\s+(?:jest\s+)?moja\s+waga\b"#,
+    ]
+
+    /// The value of a stored measurement statement: "Я 170 см ростом" →
+    /// ("170", .centimetres); "Мій зріст 170" → ("170", nil). `nil` when the
+    /// record states no 2–3 digit value.
+    enum MeasurementUnit: Sendable { case centimetres, kilograms }
+    static func measuredValue(in canonicalContent: String) -> (number: String, unit: MeasurementUnit?)? {
+        let l = canonicalContent.lowercased()
+        guard let regex = try? NSRegularExpression(pattern: #"(\d{2,3})(?:\s*(см|cm|сантиметр\w*|centimet\w*|zentimeter|кг|kg|кілограм\w*|kilo\w*))?"#),
+              let match = regex.firstMatch(in: l, range: NSRange(l.startIndex..., in: l)),
+              let numberRange = Range(match.range(at: 1), in: l)
+        else { return nil }
+        let unitText = Range(match.range(at: 2), in: l).map { String(l[$0]) } ?? ""
+        let unit: MeasurementUnit? = ["см", "cm", "сант", "centi", "zenti"].contains(where: unitText.hasPrefix) ? .centimetres
+            : ["кг", "kg", "кіло", "kilo"].contains(where: unitText.hasPrefix) ? .kilograms : nil
+        return (String(l[numberRange]), unit)
+    }
+
+    private static let dash = #"\s*[—–:-]?\s*"#
+    private static let heightPatterns: [String] = [
+        #"(?:^|[\s,.])я\s+(?:маю\s+)?\d{2,3}\s*(?:см|сантиметр\w*)\s+(?:ростом|зростом|зросту)"#,
+        #"(?:^|[\s,.])я\s+(?:ростом|зростом)\s+\d{2,3}"#,
+        #"(?:^|[\s,.])(?:мій|у мене|в мене)\s+(?:зріст|ріст)"# + dash + #"\d{2,3}"#,
+        #"(?:^|[\s,.])(?:зріст|ріст)\s+(?:у|в)\s+мене"# + dash + #"\d{2,3}"#,
+        #"\bi(?:'m| am)\s+\d{2,3}\s*(?:cm|centimet(?:er|re)s?)\b"#,
+        #"\bmy height is\s+\d{2,3}"#,
+        #"\bich bin\s+\d{2,3}\s*(?:cm|zentimeter)\b"#,
+        #"\bmeine (?:körper)?größe (?:ist|beträgt)\s+\d{2,3}"#,
+        #"\bmam\s+\d{2,3}\s*cm\b"#,
+        #"\bmój wzrost (?:to|wynosi)\s+\d{2,3}"#,
+        #"\bmierzę\s+\d{2,3}"#,
+    ]
+    private static let weightPatterns: [String] = [
+        #"(?:^|[\s,.])я\s+важу\s+\d{2,3}"#,
+        #"(?:^|[\s,.])(?:моя|у мене|в мене)\s+вага"# + dash + #"\d{2,3}"#,
+        #"(?:^|[\s,.])вага\s+(?:у|в)\s+мене"# + dash + #"\d{2,3}"#,
+        #"\bi weigh\s+\d{2,3}"#,
+        #"\bmy weight is\s+\d{2,3}"#,
+        #"\bich wiege\s+\d{2,3}"#,
+        #"\bmein gewicht (?:ist|beträgt)\s+\d{2,3}"#,
+        #"(?:^|[\s,.])ważę\s+\d{2,3}"#,
+        #"\bmoja waga (?:to|wynosi)\s+\d{2,3}"#,
+    ]
+
+    static let originMarkers: [String] = [
+        "i'm from ", "i am from ", "i'm originally from ", "i am originally from ", "i come from ",
+        "я з ", "я із ", "я родом з", "я родом із",
+        "ich komme aus ", "ich bin aus ", "ich stamme aus ",
+        "jestem z ", "pochodzę z ", "pochodze z ",
+    ]
 }

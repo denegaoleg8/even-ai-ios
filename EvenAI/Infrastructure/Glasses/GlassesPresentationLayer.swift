@@ -82,6 +82,12 @@ enum GlassesPresentationLayer {
         for turn: ConversationTurn,
         maxCharactersPerPage: Int = GlassesTextPaginator.defaultMaxCharactersPerPage
     ) -> [String] {
+        #if DEBUG
+        // Physical G2 trace — fires unconditionally on every call, so
+        // "this line never appears for turnID=X" is itself diagnostic
+        // (the turn never reached presentation at all).
+        DiagnosticTrace.log("G2_PRESENTATION", "directAnswer=\(turn.suggestedReplies.contains(where: \.isDirectAnswer)) turnID=\(turn.id) hasTranslation=\(!(turn.ukrainianTranslation ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)")
+        #endif
         // **Physical-retest forensic fix.** A direct Personal AI answer
         // (`SuggestedReply.isDirectAnswer`) is self-contained — it already
         // carries its own source text AND Ukrainian gloss, produced by
@@ -109,6 +115,9 @@ enum GlassesPresentationLayer {
            let direct = turn.suggestedReplies.first(where: \.isDirectAnswer),
            !direct.originalLanguageText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             let block = "Personal AI:\n\(direct.originalLanguageText)\nUA: \(direct.ukrainianText)"
+            #if DEBUG
+            DiagnosticTrace.log("G2_DIRECT_ANSWER", "presented=true turnID=\(turn.id) path=translationIndependent")
+            #endif
             guard block.count > maxCharactersPerPage else { return [block] }
             return GlassesTextPaginator.pages(for: block, maxCharactersPerPage: maxCharactersPerPage, overlapWordCount: 0)
         }
@@ -116,6 +125,11 @@ enum GlassesPresentationLayer {
         guard let translation = turn.ukrainianTranslation?.trimmingCharacters(in: .whitespacesAndNewlines),
               !translation.isEmpty
         else {
+            #if DEBUG
+            if turn.suggestedReplies.contains(where: \.isDirectAnswer) {
+                DiagnosticTrace.log("G2_DIRECT_ANSWER", "presented=false turnID=\(turn.id) reason=emptyDirectAnswerText")
+            }
+            #endif
             return []
         }
 
@@ -128,8 +142,24 @@ enum GlassesPresentationLayer {
         )
 
         guard !validReplies.isEmpty else {
+            #if DEBUG
+            if turn.suggestedReplies.contains(where: \.isDirectAnswer) {
+                // A direct answer was produced for this turn but did not
+                // survive into `validReplies` (e.g. trimmed as empty, or
+                // this turn has no translation yet so `pages(for:)` never
+                // even reaches this far in a normal call — see the guard at
+                // the top of this function). Physical-retest forensic
+                // diagnostic (Part D).
+                DiagnosticTrace.log("G2_DIRECT_ANSWER", "presented=false turnID=\(turn.id) reason=filteredBeforeDisplay")
+            }
+            #endif
             return GlassesTextPaginator.pages(for: header, maxCharactersPerPage: maxCharactersPerPage)
         }
+        #if DEBUG
+        if let direct = validReplies.first(where: \.isDirectAnswer) {
+            DiagnosticTrace.log("G2_DIRECT_ANSWER", "presented=true turnID=\(turn.id) isDirectAnswer=\(direct.isDirectAnswer)")
+        }
+        #endif
 
         // A single reply: one bilingual page, header + reply, no numbering
         // — same shape as before minus the "Reply 1:" label. A direct

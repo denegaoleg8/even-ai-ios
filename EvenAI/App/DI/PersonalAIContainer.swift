@@ -87,6 +87,9 @@ struct PersonalAIContainer: Sendable {
     /// which Apple user id (if any) is currently linked. Never the identity
     /// token — see `AppleIdentityStoring`'s own doc comment.
     let appleIdentityStore: any AppleIdentityStoring
+    /// F3: keeps the semantic index in step with memory in the background.
+    /// `nil` when no semantic model is active (the lexical-only default).
+    var semanticIndexMaintainer: SemanticIndexMaintainer? = nil
 
     /// Production. No external cloud provider — local-only, honestly labelled.
     /// A developer build launched with `-EvenAISimulatedCloud` gets the
@@ -98,8 +101,17 @@ struct PersonalAIContainer: Sendable {
             return .simulated()
         }
         #endif
-        return make(cloudService: nil, environment: .notConfigured)
+        return make(cloudService: nil, environment: .notConfigured, semanticRetrieval: .bundledModelIfAvailable)
     }()
+
+    /// F3 — whether semantic retrieval is wired. Production (`live`) uses
+    /// the bundled on-device model when the build contains it; every other
+    /// construction (tests, previews, `simulated()`) stays lexical unless it
+    /// asks, so its results never depend on a model compiling in time.
+    enum SemanticRetrieval: Sendable {
+        case off
+        case bundledModelIfAvailable
+    }
 
     /// In-process simulation. **Tests and developer builds only** — its
     /// "server" is RAM and does not survive an app relaunch. Never wired by
@@ -122,7 +134,12 @@ struct PersonalAIContainer: Sendable {
     ///   double instead, so this composition root itself had zero direct
     ///   coverage. This parameter closes that gap without changing what
     ///   `.live` builds.
-    static func make(cloudService: (any PersonalCloudService)?, environment: PersonalCloudEnvironment, directory: URL? = nil) -> PersonalAIContainer {
+    static func make(
+        cloudService: (any PersonalCloudService)?,
+        environment: PersonalCloudEnvironment,
+        directory: URL? = nil,
+        semanticRetrieval: SemanticRetrieval = .off
+    ) -> PersonalAIContainer {
         // Resolve a canonical owner id up front so backup/recovery always has a
         // working namespace — V1: this device's Keychain-stable identity, no
         // account and no backend required. `updateOwner(_:)` can later upgrade
@@ -134,6 +151,21 @@ struct PersonalAIContainer: Sendable {
         let fileStore = EncryptedDocumentFile(keyStore: keyStore)
 
         let memoryStore = LocalPersonalMemoryStore(directory: directory, fileStore: fileStore)
+        // TEMPORARY runtime-forensic trace (G2/AI-Chat shared-dependency
+        // investigation) — logs this container build's store identity
+        // exactly once. `memoryStore` below is passed to BOTH
+        // `contextBuilder` (G2 + AI Chat's `personalContext(for:...)` seam)
+        // and the returned `PersonalAIContainer.memoryStore` (AI Chat's
+        // `makeService()`) as the literal same Swift value — this log
+        // exists to make that fact independently checkable from a live
+        // console capture, not because static analysis leaves it in doubt
+        // (`LocalPersonalMemoryStore` is an `actor` — a reference type —
+        // and `PersonalAIContainer.live` is a `static let`, so Swift's own
+        // exactly-once-initialization guarantee already makes divergence
+        // impossible here).
+        #if DEBUG
+        DiagnosticTrace.log("PERSONAL_AI_STORE_INSTANCE", "id=\(ObjectIdentifier(memoryStore))")
+        #endif
         let conversationStore = LocalPersonalAIConversationStore(directory: directory, fileStore: fileStore)
         // Photo Phase A/B — image bytes, encrypted at rest via the same
         // `fileStore`/`keyStore` as memory and conversations. A separate
@@ -148,8 +180,16 @@ struct PersonalAIContainer: Sendable {
         // on-device multilingual encoder drops in here as a one-line swap in
         // a later slice; the derived index is already wired and encrypted at
         // rest via the same `fileStore` as memory.
-        let semanticScorer: any SemanticMemoryScoring = NoSemanticScorer()
+        //
+        // F3: `.bundledModelIfAvailable` swaps in the on-device trimmed E5
+        // model (tools/e5-trim/README.md) when this build carries it.
+        let bundledScorer: E5SemanticScorer? = semanticRetrieval == .bundledModelIfAvailable ? E5SemanticScorer.makeIfBundled() : nil
+        let semanticScorer: any SemanticMemoryScoring = bundledScorer ?? NoSemanticScorer()
         let embeddingIndex = EmbeddingVectorIndex(directory: directory, fileStore: fileStore)
+        let semanticIndexMaintainer = bundledScorer.map {
+            SemanticIndexMaintainer(store: memoryStore, index: embeddingIndex, scorer: $0)
+        }
+        DiagnosticTrace.log("SEMANTIC_MODEL", "wired=\(bundledScorer != nil ? "e5" : "none")")
         let dataStore = LocalPersonalDataStore(
             memory: memoryStore,
             conversations: conversationStore,
@@ -258,13 +298,21 @@ struct PersonalAIContainer: Sendable {
             recoveryKeyManager: recoveryKeyManager,
             ownershipAdopter: ownershipAdopter,
             appleIdentityAuthenticator: appleIdentityAuthenticator,
-            appleIdentityStore: appleIdentityStore
+            appleIdentityStore: appleIdentityStore,
+            semanticIndexMaintainer: semanticIndexMaintainer
         )
     }
 
     @MainActor
     func makeService() -> PersonalAIService {
-        PersonalAIService(
+        var nudge: (@Sendable () -> Void)?
+        if let maintainer = semanticIndexMaintainer {
+            nudge = { maintainer.nudge() }
+            // Load E5 now so the first G2/Chat question of this launch
+            // doesn't spend its 2 s semantic budget loading the model.
+            maintainer.warmUpInBackground()
+        }
+        return PersonalAIService(
             store: memoryStore,
             contextBuilder: contextBuilder,
             modelProvider: modelProvider,
@@ -284,7 +332,8 @@ struct PersonalAIContainer: Sendable {
                 ownershipAdopter: ownershipAdopter,
                 appleIdentityAuthenticator: appleIdentityAuthenticator,
                 appleIdentityStore: appleIdentityStore
-            )
+            ),
+            semanticIndexNudge: nudge
         )
     }
 }

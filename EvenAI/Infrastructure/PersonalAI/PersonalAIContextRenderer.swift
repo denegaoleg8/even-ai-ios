@@ -20,6 +20,11 @@ enum PersonalAIContextRenderer {
         var people: [MemoryRecord]
         var otherMemories: [MemoryRecord]
         var excerpts: [ConversationExcerpt]
+        /// Recent notes offered when nothing matched — see
+        /// `PersonalAIContextRequest.offersUnmatchedRecentNotes`.
+        var unmatchedNotes: [MemoryRecord] = []
+        /// F3 semantic additions — rendered in their own, labelled section.
+        var semanticMatches: [MemoryRecord] = []
         var styleInstructions: String
         var tokenBudget: Int
         var memoryDisabled: Bool
@@ -106,6 +111,33 @@ enum PersonalAIContextRenderer {
             trace.append("excerpts=\(input.excerpts.count)")
         }
 
+        let memoryMatched = !input.knownProfileFacts.isEmpty || !input.projects.isEmpty || !input.people.isEmpty
+            || !input.otherMemories.isEmpty || !input.excerpts.isEmpty
+        let hasSemantic = !input.memoryDisabled && !input.semanticMatches.isEmpty
+        // The builder decides when these are offered (nothing matched the
+        // question itself — records carried in only by earlier turns don't
+        // count), so they are shown whenever given.
+        if !input.memoryDisabled, !input.unmatchedNotes.isEmpty {
+            let lines = input.unmatchedNotes.prefix(6)
+                .map { "• The user has said: \u{201C}\($0.canonicalContent)\u{201D}" }
+                .joined(separator: "\n")
+            let lead = (hasSemantic || memoryMatched) ? "" : "\(noMemoryMatchedNote) "
+            sections.append((2, "\(lead)Recent notes from the user, NOT matched to this message — use one only if it genuinely answers it:\n\(lines)"))
+            trace.append("unmatchedNotes=\(input.unmatchedNotes.count)")
+        }
+
+        // F3 — appended last among equal-priority sections, so under budget
+        // pressure it is dropped before anything lexical retrieval or the F2
+        // fallback contributed (F3 only ever adds to what was there).
+        if hasSemantic {
+            let lines = input.semanticMatches.prefix(3)
+                .sorted { $0.updatedAt > $1.updatedAt }
+                .map { "• (\(Self.relativeDay($0.updatedAt))) the user said: \u{201C}\($0.canonicalContent)\u{201D}" }
+                .joined(separator: "\n")
+            sections.append((2, "\(semanticMatchesLead)\n\(lines)"))
+            trace.append("semanticMatches=\(input.semanticMatches.count)")
+        }
+
         if !input.memoryDisabled, !input.styleInstructions.isEmpty {
             sections.append((3, "Response style: \(input.styleInstructions)"))
             trace.append("style")
@@ -114,7 +146,13 @@ enum PersonalAIContextRenderer {
         // Budget trim — drop from the bottom (lowest priority) until it fits.
         var ordered = sections.sorted { $0.priority < $1.priority }
         func assembled() -> String { ordered.map(\.text).joined(separator: "\n\n") }
-        while approxTokens(assembled()) > max(0, input.tokenBudget - antiGenericGuidanceTokens), ordered.count > 1 {
+        // An empty retrieval is stated, never left implicit — otherwise
+        // "you are the user's persistent Personal AI… use what you know"
+        // invites a model to improvise memories it was never given.
+        let emptyNote = (!input.memoryDisabled && !memoryMatched && input.unmatchedNotes.isEmpty && !hasSemantic) ? noMemoryMatchedNote : nil
+        if emptyNote != nil { trace.append("noMemoryMatched") }
+        let fixedTokens = antiGenericGuidanceTokens + approxTokens(memoryGroundingGuidance) + approxTokens(emptyNote ?? "")
+        while approxTokens(assembled()) > max(0, input.tokenBudget - fixedTokens), ordered.count > 1 {
             let removed = ordered.removeLast()
             trace.append("dropped_for_budget(priority=\(removed.priority))")
         }
@@ -123,7 +161,12 @@ enum PersonalAIContextRenderer {
         // never dropped — it is the production mechanism that keeps replies
         // from collapsing to "thanks for sharing" / "that's interesting".
         var body = ordered.map(\.text)
+        if let emptyNote { body.append(emptyNote) }
         body.append(antiGenericGuidance)
+        // The only memory rule a remote model receives (its instructions ARE
+        // this text) — Foundation Models carries the same rule in its own
+        // session instructions.
+        if !input.memoryDisabled { body.append(memoryGroundingGuidance) }
         trace.append("guidance")
 
         let text = "You are the user's persistent Personal AI. " + body.joined(separator: "\n\n")
@@ -134,6 +177,15 @@ enum PersonalAIContextRenderer {
     static let antiGenericGuidance = "Use what you know naturally — connect the user's message to relevant context, draw implications, and ask a genuinely useful follow-up when appropriate. Do not narrate that you are using memory, and never reply with empty acknowledgements like \"thanks for sharing\" or \"that's interesting\" when you have something substantive to say. When the user asks a direct question about themselves and a known fact above answers it, state that answer plainly — do not deflect and do not ask for what you already know."
 
     static var antiGenericGuidanceTokens: Int { approxTokens(antiGenericGuidance) }
+
+    static let noMemoryMatchedNote = "Nothing in the user's stored memory matched this message."
+
+    /// F3 section header. These notes were found by meaning, not by matching
+    /// words, so they may be only loosely related — and a note may describe
+    /// someone else the user mentioned (a relative, a colleague).
+    static let semanticMatchesLead = "Possibly related notes from the user's memory, found by meaning rather than exact words (newest first). A note may be only loosely related, or may describe someone else the user mentioned (a relative, a colleague) — use one only if it genuinely answers this message, and if two disagree the newest is correct:"
+
+    static let memoryGroundingGuidance = "You know the user only from the text above. If it doesn't answer a question about them, say you don't have that in memory yet — never guess."
 
     static func approxTokens(_ s: String) -> Int { max(0, s.count / 4) }
 

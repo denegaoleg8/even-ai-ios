@@ -1,4 +1,5 @@
 import Foundation
+import OSLog
 
 /// **Phase 3 — Personal AI → G2 Integration.**
 ///
@@ -36,17 +37,6 @@ struct PersonalAIContextEnrichingSuggestedReplyGenerator: SuggestedReplyGenerati
     /// the engine.
     private let conversationProfile: @Sendable () -> ConversationProfile
     private let config: PersonalAIReplyEnrichmentConfig
-    /// **Single-tap "Ask Personal AI."** The SAME provider-independent
-    /// `PersonalAIModelProviding` router Personal AI Chat uses
-    /// (`PersonalAIContainer.live.modelProvider` — Apple/FoundationModels
-    /// → remote Personal AI when enabled → the deterministic heuristic
-    /// fallback), reused here rather than a second G2-only implementation.
-    /// `nil` is a safe, backward-compatible default: every existing call
-    /// site (production's non-Ask-AI wiring history, every existing test)
-    /// keeps compiling and behaving unchanged; a turn that somehow reaches
-    /// `askPersonalAIAnswerReplies` with this `nil` fails gracefully
-    /// (`[]`), never a crash.
-    private let askPersonalAIProvider: (any PersonalAIModelProviding)?
     /// **The canonical, single-resolution-per-turn cache.** `EvenAIApp`
     /// constructs the local (immediate) and remote (DEBUG async) reply
     /// generators as TWO separate instances of this type — before this,
@@ -76,6 +66,13 @@ struct PersonalAIContextEnrichingSuggestedReplyGenerator: SuggestedReplyGenerati
     /// baseline; only the already-asynchronous, already-grace-windowed
     /// remote pass ever waits on knowledge resolution.
     private let knowledgeAdapter: (any PersonalAIKnowledgeResolving)?
+    /// **Shared knowledge → G2 conversation answers.** When set, a question
+    /// the OTHER person asks the wearer in an ordinary G2 conversation turn
+    /// ("How old are you?") is answered from the shared Personal AI memory —
+    /// see `G2ListenerQuestionAnswerer`. `nil` (the default) keeps every
+    /// existing call site byte-for-byte unchanged; production wires it on the
+    /// local/immediate decorator only (`EvenAIApp.makeLocalG2ReplyGenerator`).
+    private let listenerAnswerer: G2ListenerQuestionAnswerer?
 
     init(
         base: any SuggestedReplyGenerating,
@@ -83,18 +80,18 @@ struct PersonalAIContextEnrichingSuggestedReplyGenerator: SuggestedReplyGenerati
         ownerID: @escaping @Sendable () -> String?,
         conversationProfile: @escaping @Sendable () -> ConversationProfile,
         config: PersonalAIReplyEnrichmentConfig = .default,
-        askPersonalAIProvider: (any PersonalAIModelProviding)? = nil,
         contextCache: PersonalAIContextCache = PersonalAIContextCache(),
-        knowledgeAdapter: (any PersonalAIKnowledgeResolving)? = nil
+        knowledgeAdapter: (any PersonalAIKnowledgeResolving)? = nil,
+        listenerAnswerer: G2ListenerQuestionAnswerer? = nil
     ) {
         self.base = base
         self.contextBuilder = contextBuilder
         self.ownerID = ownerID
         self.conversationProfile = conversationProfile
         self.config = config
-        self.askPersonalAIProvider = askPersonalAIProvider
         self.contextCache = contextCache
         self.knowledgeAdapter = knowledgeAdapter
+        self.listenerAnswerer = listenerAnswerer
     }
 
     func generateReplies(for turn: ConversationTurn, context: SuggestedReplyContext) async throws -> [SuggestedReply] {
@@ -103,64 +100,46 @@ struct PersonalAIContextEnrichingSuggestedReplyGenerator: SuggestedReplyGenerati
 
         let ownerAtStart = ownerID()
 
-        // --- Single-tap "Ask Personal AI" (explicit invocation) --------
-        // Checked FIRST, ahead of the narrow `ProfileQuestionDetector`
-        // gate below: an explicit physical tap is the intent signal, not
-        // the question's own phrasing — per the read-only audit's finding
-        // that a general question ("Який мій пріоритет у Aurora?") never
-        // matched `ProfileQuestionDetector`'s closed phrase table and so
-        // fell through to ordinary suggested-reply drafting. `turn
-        // .isAskPersonalAIQuery` is set exclusively by
-        // `AIConversationEngine.prepareAndDispatch(final:)` consuming an
-        // armed single-tap — never inferred from text here.
-        if turn.isAskPersonalAIQuery {
-            do {
-                return try await askPersonalAIAnswerReplies(turn: turn, context: context, ownerAtStart: ownerAtStart)
-            } catch is CancellationError {
-                DiagnosticTrace.log("G2_ASK_AI_RESULT", "cancelled turnID=\(turn.id)")
-                throw CancellationError()
-            } catch {
-                // Fail gracefully — never fall through to ordinary
-                // suggested-reply drafting for an explicitly-invoked
-                // Personal AI question.
-                #if DEBUG
-                DiagnosticTrace.log("G2_ASK_AI_RESULT", "produced=false turnID=\(turn.id) reason=\(type(of: error))")
-                #endif
-                return []
-            }
-        }
+        // --- Single-tap "Ask Personal AI" -----------------------------
+        // Answered only by the JARVIS pipeline (`AIConversationEngine`
+        // hands it to `PersonalAIQuestionAnswering`); a suggested-reply
+        // generator never answers it — nor reaches here for it.
+        guard !turn.isAskPersonalAIQuery else { return [] }
 
-        // --- Direct Personal AI intent gate ---------------------------
-        // Conservative and deterministic: reuses the SAME multilingual
-        // profile-question detector (`ProfileQuestionDetector`) Personal AI
-        // Chat already answers "Як мене звати?"/"What's my name?" from.
-        // Checked first, on the raw turn text alone — negligible cost for
-        // the overwhelming majority of turns, which are ordinary
-        // conversation and simply don't match. Only a high-confidence
-        // self/profile question routes here; second-person small talk
-        // ("what's YOUR name?"), greetings, and every other statement fall
-        // through unchanged to the existing enrichment + reply path below.
-        // See `directAnswerReplies` for why this never falls through to
-        // `base` once a direct question is recognised.
-        let directAsks = ProfileQuestionDetector().aspects(in: turn.originalText)
-        #if DEBUG
-        // Physical G2 trace. No user content — a boolean/count/enum label
-        // only, never the transcript or a memory value.
-        DiagnosticTrace.log("G2_DIRECT_INTENT", "evaluated=\(!directAsks.isEmpty) turnID=\(turn.id) aspectCount=\(directAsks.count) reason=\(directAsks.isEmpty ? "noMatch" : "profileQuestion")")
-        DiagnosticTrace.log("G2_ROUTE", "\(directAsks.isEmpty ? "conversation" : "personalAI") turnID=\(turn.id)")
-        #endif
-        if !directAsks.isEmpty {
+        // A first-person profile question heard here ("What's my name?") is
+        // the OTHER person asking about THEMSELVES — never answered with the
+        // wearer's facts. The wearer asks Personal AI with a tap (above).
+
+        // --- Shared knowledge: a question asked TO the wearer -----------
+        // The one ordinary-turn shape that MUST use personal memory: the
+        // other person asks the wearer something about themselves ("How old
+        // are you?", "What is the goal of Atlas?"). Answered from the shared
+        // store, grounded, or not at all — `.noGroundedFact` /
+        // `.notAListenerQuestion` fall through to the unchanged path below.
+        // Ambient enrichment of statements/small talk stays disabled.
+        if let listenerAnswerer {
             do {
-                return try await directAnswerReplies(asks: directAsks, turn: turn, context: context, ownerAtStart: ownerAtStart)
+                let outcome = try await listenerAnswerer.answer(turn: turn)
+                let delivered: (SuggestedReply, String)? = {
+                    switch outcome {
+                    case .answered(let reply, let source): return (reply, source)
+                    case .notInMemory(let reply): return (reply, "notInMemory")
+                    case .noGroundedFact, .notAListenerQuestion: return nil
+                    }
+                }()
+                if let (reply, source) = delivered {
+                    try Task.checkCancellation()
+                    if ownerID() == ownerAtStart {
+                        DiagnosticTrace.log("G2_LISTENER_RESULT", "turnID=\(turn.id) delivered=yes source=\(source)")
+                        return [reply]
+                    }
+                    DiagnosticTrace.log("G2_LISTENER_RESULT", "turnID=\(turn.id) delivered=no reason=ownerChanged")
+                }
             } catch is CancellationError {
-                DiagnosticTrace.log("PERSONAL_AI_DIRECT_ANSWER", "cancelled turnID=\(turn.id)")
                 throw CancellationError()
             } catch {
-                // Fail gracefully — never fall through to "draft a reply to
-                // say", which is the wrong semantic for a question that was
-                // never addressed to another person.
-                DiagnosticTrace.log("PERSONAL_AI_DIRECT_ANSWER", "failed turnID=\(turn.id) reason=\(type(of: error))")
-                return []
+                // Retrieval timeout — ordinary drafting below, never a guess.
+                DiagnosticTrace.log("G2_LISTENER_FALLBACK", "turnID=\(turn.id) reason=\(type(of: error))")
             }
         }
 
@@ -171,9 +150,8 @@ struct PersonalAIContextEnrichingSuggestedReplyGenerator: SuggestedReplyGenerati
         // Replies for ordinary conversation remained unreliable — sometimes
         // missing a known fact, sometimes (via the DEBUG remote tier)
         // inventing an unsupported one. Per explicit instruction, this is
-        // no longer patched incrementally. The two gates above (single-tap
-        // Ask Personal AI; `ProfileQuestionDetector`'s narrow direct-answer
-        // question route) are UNCHANGED and still fully active — only
+        // no longer patched incrementally. The listener-question answerer
+        // above is still fully active — only
         // AMBIENT enrichment of an ordinary conversational turn's suggested
         // replies is turned off here, unconditionally, restoring exactly
         // the `enrichment == nil` fallback this type already used for
@@ -408,221 +386,6 @@ struct PersonalAIContextEnrichingSuggestedReplyGenerator: SuggestedReplyGenerati
         return EnrichmentResult(block: rendered, relevantFact: relevantFact)
     }
 
-    /// High-confidence direct Personal AI questions ("Як мене звати?",
-    /// "What's my name?") bypass reply drafting entirely and answer
-    /// directly from the user's own stored `.profile` facts — never
-    /// invented, never routed through a "suggest something to say" prompt.
-    /// Reuses `HeuristicPersonalAIModelProvider.directProfileAnswer`, the
-    /// exact deterministic, multilingual, non-fabricating mechanism
-    /// Personal AI Chat already answers these from: no second memory
-    /// system, no duplicated profile logic, no new detector.
-    ///
-    /// Deliberately kept to the deterministic heuristic tier rather than
-    /// the full on-device/remote model waterfall `PersonalAIModelProviding`
-    /// offers: `directProfileAnswer`'s answers are short, template-bounded
-    /// sentences that fit G2's tiny display by construction, where a model
-    /// tier's answer length and latency are unbounded and this path must
-    /// never put continuous listening or the reply budget at risk to reach
-    /// one. Extending this to a length-capped model-tier answer is a future
-    /// increment once physical hardware testing has validated the budget,
-    /// mirroring how `PersonalAIModelReplyGenerator` already treats its own
-    /// model tier for ordinary G2 replies.
-    ///
-    /// Returns `[]` — never throws for "nothing found" — whenever memory is
-    /// disabled, nothing on file answers the question, or the answer would
-    /// not fit G2's existing reply character budget: a recognised direct
-    /// question must never fabricate an answer and must never fall back to
-    /// a generic conversational reply, so "no answer" always means no
-    /// replies at all for this turn, not a wrong-semantic substitute.
-    private func directAnswerReplies(
-        asks: Set<ProfileAspect>,
-        turn: ConversationTurn,
-        context: SuggestedReplyContext,
-        ownerAtStart: String?
-    ) async throws -> [SuggestedReply] {
-        let request = PersonalAIContextRequest(
-            surface: config.surface,
-            userMessage: turn.originalText,
-            recentConversation: context.recentTurns
-                .suffix(config.maxRecentConversationLines)
-                .map(\.originalText),
-            conversationID: nil,
-            tokenBudget: config.contextTokenBudget,
-            now: Date()
-        )
-
-        let builder = contextBuilder
-        let personal = try await Self.withEnrichmentTimeout(config.enrichmentTimeout) {
-            await builder.buildContext(request)
-        }
-
-        // Re-validate BEFORE the result can influence anything — same
-        // discipline as `enrichmentBlock`.
-        try Task.checkCancellation()
-        guard ownerID() == ownerAtStart else {
-            DiagnosticTrace.log("PERSONAL_AI_DIRECT_ANSWER", "discarded turnID=\(turn.id) reason=ownerChanged")
-            return []
-        }
-        guard !personal.memoryDisabled else { return [] }
-
-        let profileFacts = personal.relevantMemories.filter { $0.category == .profile }
-        #if DEBUG
-        // Counts only — never a fact's content.
-        DiagnosticTrace.log("G2_MEMORY", "retrievalInvoked=true resultCount=\(profileFacts.count) turnID=\(turn.id) route=personalAI")
-        DiagnosticTrace.log("G2_PROVIDER", "selected=heuristic turnID=\(turn.id)")
-        #endif
-        let targetLanguage = HeuristicPersonalAIModelProvider.explicitLanguageOverride(personal)
-            ?? HeuristicPersonalAIModelProvider.detectedResponseLanguage(turn.originalText)
-        guard let primary = HeuristicPersonalAIModelProvider.directProfileAnswer(asks: asks, facts: profileFacts, language: targetLanguage) else {
-            // Recognised as a direct question but nothing on file answers
-            // it — never fabricate, never fall back to a generic reply.
-            DiagnosticTrace.log("PERSONAL_AI_DIRECT_ANSWER", "noAnswer turnID=\(turn.id)")
-            #if DEBUG
-            DiagnosticTrace.log("G2_DIRECT_ANSWER", "produced=false turnID=\(turn.id)")
-            #endif
-            return []
-        }
-        #if DEBUG
-        DiagnosticTrace.log("G2_DIRECT_ANSWER", "produced=true turnID=\(turn.id)")
-        #endif
-        // The Ukrainian gloss every `SuggestedReply` carries — same
-        // deterministic templates, just rendered in Ukrainian, so this
-        // needs no translation step. Identical to `primary` when the
-        // question was already Ukrainian.
-        let ukrainian = HeuristicPersonalAIModelProvider.directProfileAnswer(asks: asks, facts: profileFacts, language: .uk) ?? primary
-
-        // G2's existing display budget — dropped, never truncated, exactly
-        // matching `PersonalAIModelReplyGenerator`'s own discipline for
-        // ordinary replies. A profile-answer sentence is short by
-        // construction; this is a safety net, not the primary control.
-        guard primary.count <= GlassesTextPaginator.suggestedReplyCharacterBudget,
-              ukrainian.count <= GlassesTextPaginator.suggestedReplyUkrainianCharacterBudget
-        else {
-            DiagnosticTrace.log("PERSONAL_AI_DIRECT_ANSWER", "droppedOverBudget turnID=\(turn.id)")
-            return []
-        }
-
-        DiagnosticTrace.log("PERSONAL_AI_DIRECT_ANSWER", "applied turnID=\(turn.id) aspects=\(asks.map(\.rawValue).sorted())")
-        return [SuggestedReply(originalLanguageText: primary, ukrainianText: ukrainian, ordering: 0, isDirectAnswer: true)]
-    }
-
-    /// **Single-tap "Ask Personal AI."** Unlike `directAnswerReplies`
-    /// (narrow, template-only, gated on `ProfileQuestionDetector`), this
-    /// answers an ARBITRARY question — the explicit tap is the whole gate,
-    /// per this type's own doc comment on `turn.isAskPersonalAIQuery`. It
-    /// reuses exactly the pipeline AI Chat already uses successfully:
-    /// build full Personal AI context (`.personalChat` surface and token
-    /// budget, matching Chat's own scope — an explicitly-invoked question
-    /// is a Chat-shaped interaction, not a G2 reply-enrichment one), then
-    /// hand it to `askPersonalAIProvider` — the SAME `PersonalAIModelProviding`
-    /// router Chat calls (`FallbackPersonalAIModelProvider`: Apple/
-    /// FoundationModels → remote Personal AI when enabled → the
-    /// deterministic heuristic tier, which never fabricates and never
-    /// returns the generic-conversation phrasing that started this whole
-    /// investigation). No length-drop safety net here (unlike
-    /// `directAnswerReplies`'s template-bounded answers): a longer natural
-    /// answer paginates across swipeable pages via `GlassesPresentationLayer
-    /// .pages(for:)`'s own `isDirectAnswer` branch — it is not squeezed
-    /// against a second suggestion the way an ordinary reply is.
-    ///
-    /// Returns `[]` — never throws for "nothing found" — whenever memory
-    /// is disabled, the provider has nothing configured, or the answer
-    /// comes back empty: an explicit Ask AI question must never fabricate
-    /// and must never fall back to a generic conversational reply.
-    private func askPersonalAIAnswerReplies(
-        turn: ConversationTurn,
-        context: SuggestedReplyContext,
-        ownerAtStart: String?
-    ) async throws -> [SuggestedReply] {
-        guard let provider = askPersonalAIProvider else {
-            #if DEBUG
-            DiagnosticTrace.log("G2_ASK_AI_RESULT", "produced=false turnID=\(turn.id) reason=noProvider")
-            #endif
-            return []
-        }
-
-        let request = PersonalAIContextRequest(
-            surface: .personalChat,
-            userMessage: turn.originalText,
-            // Deliberately empty — an Ask AI question is a standalone
-            // query against Personal AI memory, not blended with whatever
-            // ambient conversation (possibly someone else's speech, or
-            // already-filtered Ukrainian) happened right before the tap.
-            recentConversation: [],
-            conversationID: nil,
-            tokenBudget: Self.askPersonalAITokenBudget,
-            now: Date()
-        )
-        let builder = contextBuilder
-        let personal = try await Self.withEnrichmentTimeout(config.enrichmentTimeout) {
-            await builder.buildContext(request)
-        }
-
-        try Task.checkCancellation()
-        guard ownerID() == ownerAtStart else {
-            DiagnosticTrace.log("PERSONAL_AI_ASK_AI", "discarded turnID=\(turn.id) reason=ownerChanged")
-            return []
-        }
-        #if DEBUG
-        DiagnosticTrace.log("G2_ASK_AI_MEMORY", "retrievalInvoked=true resultCount=\(personal.relevantMemories.count) turnID=\(turn.id) memoryDisabled=\(personal.memoryDisabled)")
-        #endif
-        guard !personal.memoryDisabled else {
-            #if DEBUG
-            DiagnosticTrace.log("G2_ASK_AI_RESULT", "produced=false turnID=\(turn.id) reason=memoryDisabled")
-            #endif
-            return []
-        }
-
-        let result: PersonalAIGenerationResult
-        do {
-            result = try await provider.generate(PersonalAIGenerationRequest(
-                personalContext: personal,
-                messages: [],
-                userMessage: turn.originalText
-            ))
-        } catch is CancellationError {
-            throw CancellationError()
-        } catch {
-            #if DEBUG
-            DiagnosticTrace.log("G2_ASK_AI_PROVIDER", "failed turnID=\(turn.id) errorType=\(type(of: error))")
-            DiagnosticTrace.log("G2_ASK_AI_RESULT", "produced=false turnID=\(turn.id) reason=providerFailed")
-            #endif
-            return []
-        }
-        #if DEBUG
-        DiagnosticTrace.log("G2_ASK_AI_PROVIDER", "selected=\(result.provider.rawValue) turnID=\(turn.id)")
-        #endif
-
-        let answer = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !answer.isEmpty else {
-            #if DEBUG
-            DiagnosticTrace.log("G2_ASK_AI_RESULT", "produced=false turnID=\(turn.id) reason=emptyAnswer")
-            #endif
-            return []
-        }
-
-        #if DEBUG
-        DiagnosticTrace.log("G2_ASK_AI_RESULT", "produced=true turnID=\(turn.id)")
-        #endif
-        // No separate Ukrainian gloss is generated — the provider is
-        // already asked to (and, for the heuristic tier, deterministically
-        // does) answer in the question's own language, which for every
-        // example this feature targets ("Як мене звати?", "Який мій
-        // пріоритет у Aurora?", …) is already Ukrainian. Answering a
-        // non-Ukrainian Ask AI question would show the same text in both
-        // fields rather than a translated gloss — a known, minor,
-        // documented limitation, not a fabricated translation.
-        return [SuggestedReply(originalLanguageText: answer, ukrainianText: answer, ordering: 0, isDirectAnswer: true)]
-    }
-
-    /// Matches Personal AI Chat's own context budget (see
-    /// `PersonalAIReplyEnrichmentConfig.contextTokenBudget`'s doc comment:
-    /// "Smaller than Personal AI Chat's 1200 — a G2 reply prompt needs
-    /// only what is relevant to the latest phrase.") An Ask AI question is
-    /// explicitly a Chat-shaped interaction, not a reply-drafting one, so
-    /// it gets Chat's own budget rather than the tuned-down G2 default.
-    private static let askPersonalAITokenBudget = 1200
-
     struct EnrichmentTimedOut: Error {}
 
     /// Race `work` against `timeout`. On the caller's task being cancelled,
@@ -828,5 +591,535 @@ actor PersonalAIContextCache {
             entries.removeValue(forKey: oldest)
         }
         return (result, false)
+    }
+}
+
+// MARK: - G2 conversation assistant: answering a question asked TO the wearer
+
+/// **Shared knowledge → G2 conversation answers.**
+///
+/// The ordinary G2 conversation pipeline (Live Translation, no tap) used to
+/// read NO personal memory at all: `generateReplies`' "RECOVERY" block hands
+/// every ordinary turn to the base generator unenriched. So "How old are
+/// you?" from the other person could never be answered from "I am 50 years
+/// old" told to AI Chat — the product's core promise.
+///
+/// This answerer closes that gap for exactly one well-defined turn shape: a
+/// QUESTION asked by the other person whose answer is a fact about the
+/// wearer (or something they own/work on, e.g. a project named in memory).
+/// It does not re-enable ambient enrichment for statements or small talk.
+///
+/// - Retrieval: the SAME `PersonalAIContextBuilding` (same store, owner,
+///   surface rules) AI Chat uses — no second memory system.
+/// - Generation: the SAME `PersonalAIModelProviding` router AI Chat uses
+///   (Apple Foundation Models → remote when enabled → heuristic). A
+///   language-model tier receives ONLY the retrieved notes plus a strict
+///   "answer as the wearer, first person, from these notes or NONE" framing;
+///   its answer is validated (no number absent from the notes, no meta talk,
+///   bounded length). The heuristic tier cannot follow that framing, so its
+///   output is never used here.
+/// - Floor: `G2ListenerAnswerComposer` — deterministic, grounded, newest-wins
+///   selection; answers in EN/DE/PL/UK without any model.
+/// - No grounded fact → `.noGroundedFact`; the caller falls through to the
+///   ordinary (unenriched, anti-fabrication-instructed) reply drafting,
+///   exactly the pre-existing behavior. Nothing is ever invented here.
+struct G2ListenerQuestionAnswerer: Sendable {
+
+    enum Outcome: Sendable, Equatable {
+        case answered(SuggestedReply, source: String)
+        /// A self-fact question ("How old are you?") whose answer is not in
+        /// memory: an honest note for the wearer, shown instead of ordinary
+        /// drafting — which could invent a plausible value.
+        case notInMemory(SuggestedReply)
+        case noGroundedFact(reason: String)
+        case notAListenerQuestion
+    }
+
+    private let contextBuilder: any PersonalAIContextBuilding
+    private let modelProvider: (any PersonalAIModelProviding)?
+    private let modelTimeout: Duration
+    private let retrievalTimeout: Duration
+
+    /// Bound on how many retrieved records are handed to a model tier / the
+    /// composer — "a capable model judges a handful", never the whole store.
+    static let candidateBound = 6
+
+    init(
+        contextBuilder: any PersonalAIContextBuilding,
+        modelProvider: (any PersonalAIModelProviding)?,
+        modelTimeout: Duration = .seconds(6),
+        retrievalTimeout: Duration = .seconds(3)
+    ) {
+        self.contextBuilder = contextBuilder
+        self.modelProvider = modelProvider
+        self.modelTimeout = modelTimeout
+        self.retrievalTimeout = retrievalTimeout
+    }
+
+    func answer(turn: ConversationTurn) async throws -> Outcome {
+        let question = turn.originalText
+        let analysis = G2ListenerQuestion.analyze(question)
+        let turnID = turn.id.uuidString
+        guard analysis.isQuestion else { return .notAListenerQuestion }
+        let language = G2ListenerQuestion.answerLanguage(detectedLanguage: turn.detectedLanguage, text: question)
+
+        Self.log("G2_LISTENER_QUESTION", "turnID=\(turnID) classified=question addressesListener=\(analysis.addressesListener) concept=\(analysis.concept?.rawValue ?? "none") language=\(language)")
+
+        // 1. Retrieval — the shared builder, expanded with the concept's own
+        //    vocabulary so "How old are you?" can reach "I turned 50".
+        let request = PersonalAIContextRequest(
+            surface: .g2Replies,
+            userMessage: ([question] + (analysis.concept?.retrievalExpansion ?? [])).joined(separator: " "),
+            recentConversation: [],
+            conversationID: nil,
+            tokenBudget: 700,
+            now: Date(),
+            profileLookup: analysis.concept.map { $0 != .leisure } ?? false,
+            // E5 by meaning for the RAW question (no concept vocabulary):
+            // "How tall are you?" / "Wie groß bist du?" reach "Мій зріст —
+            // 170 см". Added after lexical records; never another person's
+            // fact unless the question names that relation.
+            semanticQuery: question
+        )
+        let builder = contextBuilder
+        let personal = try await PersonalAIContextEnrichingSuggestedReplyGenerator.withEnrichmentTimeout(retrievalTimeout) {
+            await builder.buildContext(request)
+        }
+        try Task.checkCancellation()
+        guard !personal.memoryDisabled else {
+            Self.log("G2_LISTENER_FALLBACK", "turnID=\(turnID) reason=memoryDisabled")
+            return .noGroundedFact(reason: "memoryDisabled")
+        }
+        // The model judges lexical + meaning candidates; the deterministic
+        // floor sees ONLY the lexical ones — E5 never selects an answer by
+        // itself (measured: E5 candidates changed the composer's pick).
+        // A question to the wearer ("Are you 45?") is answered from the
+        // wearer's own facts only — never "Моєму братові 45 років." Lexical
+        // retrieval admits such records by shared words; they are dropped
+        // here unless the question names the relation ("How old is your
+        // brother?") or the person ("Do you know Anna?").
+        let retrieved = analysis.addressesListener
+            ? MemorySubject.wearerFacts(personal.relevantMemories, forQuestionToWearer: question)
+            : personal.relevantMemories
+        let candidates = Array(retrieved.prefix(Self.candidateBound))
+        let semanticIDs = Set(personal.semanticMatches.map(\.id))
+        let lexicalCandidates = Array(retrieved.filter { !semanticIDs.contains($0.id) }.prefix(Self.candidateBound))
+        let categories = Set(candidates.map(\.category.rawValue)).sorted().joined(separator: ",")
+        Self.log("G2_LISTENER_RETRIEVAL", "turnID=\(turnID) surface=g2Replies candidateCount=\(candidates.count) otherPersonDropped=\(personal.relevantMemories.count - retrieved.count) lexicalCount=\(lexicalCandidates.count) semanticCount=\(candidates.count - candidates.filter { !semanticIDs.contains($0.id) }.count) categories=[\(categories)]")
+
+        let deterministic = G2ListenerAnswerComposer.compose(question: question, analysis: analysis, candidates: lexicalCandidates, language: language)
+        Self.log("G2_LISTENER_SELECTION", "turnID=\(turnID) deterministicMatch=\(deterministic?.match.rawValue ?? "none") crossLanguage=\(deterministic?.crossLanguage ?? false)")
+
+        // A question that neither addresses the wearer nor names something in
+        // memory (entity) is not this route's business.
+        guard analysis.addressesListener || deterministic?.match == .entity || analysis.concept != nil else {
+            Self.log("G2_LISTENER_FALLBACK", "turnID=\(turnID) reason=notAddressedToWearer")
+            return .notAListenerQuestion
+        }
+        guard !candidates.isEmpty else {
+            if let concept = analysis.concept { return notInMemory(concept, language: language, turnID: turnID, reason: "noCandidates") }
+            Self.log("G2_LISTENER_FALLBACK", "turnID=\(turnID) reason=noCandidates")
+            return .noGroundedFact(reason: "noCandidates")
+        }
+
+        // 2. Model tier (semantic judgment + natural phrasing + translation).
+        var modelDeclined = false
+        if let modelProvider {
+            switch await modelAnswer(question: question, language: language, candidates: candidates, preferred: deterministic?.record, provider: modelProvider, turnID: turnID) {
+            case .accepted(let reply, let provider):
+                Self.log("G2_LISTENER_ANSWER", "turnID=\(turnID) produced=yes source=model provider=\(provider) grounded=yes")
+                return .answered(reply, source: "model:\(provider)")
+            case .declined:
+                modelDeclined = true
+            case .unavailable:
+                break
+            }
+        }
+
+        // 3. Deterministic grounded floor.
+        if let deterministic, !(modelDeclined && deterministic.match == .lexical) {
+            Self.log("G2_LISTENER_ANSWER", "turnID=\(turnID) produced=yes source=deterministic match=\(deterministic.match.rawValue) grounded=yes")
+            return .answered(
+                SuggestedReply(originalLanguageText: deterministic.answer, ukrainianText: deterministic.ukrainianGloss, ordering: 0, isDirectAnswer: true),
+                source: "deterministic:\(deterministic.match.rawValue)"
+            )
+        }
+        let reason = modelDeclined ? "modelDeclinedNoStrongMatch" : "noGroundedFact"
+        if let concept = analysis.concept { return notInMemory(concept, language: language, turnID: turnID, reason: reason) }
+        Self.log("G2_LISTENER_FALLBACK", "turnID=\(turnID) reason=\(reason)")
+        return .noGroundedFact(reason: reason)
+    }
+
+    private func notInMemory(_ concept: G2ListenerQuestion.Concept, language: HeuristicPersonalAIModelProvider.ResponseLanguage, turnID: String, reason: String) -> Outcome {
+        Self.log("G2_LISTENER_ANSWER", "turnID=\(turnID) produced=notInMemory concept=\(concept.rawValue) reason=\(reason)")
+        let note: String = {
+            switch language {
+            case .en: return "(Not in your Personal AI memory yet)"
+            case .de: return "(Noch nicht in deinem Personal-AI-Gedächtnis)"
+            case .pl: return "(Jeszcze nie ma tego w pamięci Personal AI)"
+            case .uk: return "(Цього ще немає в пам'яті Personal AI)"
+            }
+        }()
+        return .notInMemory(SuggestedReply(
+            originalLanguageText: note,
+            ukrainianText: "Цього ще немає в пам'яті Personal AI — розкажіть про це в AI Chat.",
+            ordering: 0,
+            isDirectAnswer: true
+        ))
+    }
+
+    // MARK: Model tier
+
+    private enum ModelVerdict {
+        case accepted(SuggestedReply, provider: String)
+        case declined
+        case unavailable
+    }
+
+    private func modelAnswer(
+        question: String,
+        language: HeuristicPersonalAIModelProvider.ResponseLanguage,
+        candidates: [MemoryRecord],
+        preferred: MemoryRecord?,
+        provider: any PersonalAIModelProviding,
+        turnID: String
+    ) async -> ModelVerdict {
+        // Newest first so "prefer the newest note" is literal; the record the
+        // deterministic layer judged best leads when present.
+        var ordered = candidates.sorted { $0.updatedAt > $1.updatedAt }
+        if let preferred, let index = ordered.firstIndex(where: { $0.id == preferred.id }) {
+            ordered.insert(ordered.remove(at: index), at: 0)
+        }
+        let notes = ordered.map { "- \($0.canonicalContent)" }.joined(separator: "\n")
+        let context = PersonalAIContext(
+            activeRules: [],
+            relevantMemories: ordered,
+            relevantProjects: [],
+            relevantPeople: [],
+            historicalExcerpts: [],
+            styleInstructions: "",
+            systemPromptText: "Notes the user previously told you about themselves (newest first; if two notes disagree, the newest is correct):\n\(notes)",
+            memoryDisabled: false,
+            buildTrace: ["g2ListenerNotes=\(ordered.count)"]
+        )
+        let framed = Self.framedRequest(question: question, language: language)
+        Self.log("G2_LISTENER_CONTEXT_DELIVERED", "turnID=\(turnID) noteCount=\(ordered.count) ctxLen=\(context.systemPromptText.count) promptLen=\(framed.count)")
+
+        let generated: PersonalAIGenerationResult?
+        do {
+            generated = try await PersonalAIContextEnrichingSuggestedReplyGenerator.withEnrichmentTimeout(modelTimeout) {
+                try? await provider.generate(PersonalAIGenerationRequest(
+                    personalContext: context, messages: [], userMessage: framed, maxOutputTokens: 120
+                ))
+            }
+        } catch {
+            Self.log("G2_LISTENER_MODEL", "turnID=\(turnID) outcome=unavailable errorType=\(type(of: error))")
+            return .unavailable
+        }
+        guard let result = generated else {
+            Self.log("G2_LISTENER_MODEL", "turnID=\(turnID) outcome=unavailable reason=allTiersFailed")
+            return .unavailable
+        }
+        guard result.provider != .heuristic else {
+            // The heuristic tier answers Chat-shaped questions about the
+            // user; it cannot follow the "answer as the wearer" framing.
+            Self.log("G2_LISTENER_MODEL", "turnID=\(turnID) outcome=unavailable provider=heuristic")
+            return .unavailable
+        }
+        switch G2ListenerModelAnswer.validate(result.text, notes: ordered) {
+        case .accepted(let answer, let gloss):
+            return .accepted(SuggestedReply(originalLanguageText: answer, ukrainianText: gloss, ordering: 0, isDirectAnswer: true), provider: result.provider.rawValue)
+        case .declined:
+            Self.log("G2_LISTENER_MODEL", "turnID=\(turnID) outcome=declined provider=\(result.provider.rawValue)")
+            return .declined
+        case .rejected(let why):
+            Self.log("G2_LISTENER_MODEL", "turnID=\(turnID) outcome=rejected reason=\(why) provider=\(result.provider.rawValue)")
+            return .unavailable
+        }
+    }
+
+    static func framedRequest(question: String, language: HeuristicPersonalAIModelProvider.ResponseLanguage) -> String {
+        let languageName: String = {
+            switch language {
+            case .en: return "English"
+            case .de: return "German"
+            case .pl: return "Polish"
+            case .uk: return "Ukrainian"
+            }
+        }()
+        return """
+            I am in a live spoken conversation. The other person just asked me: "\(question)"
+            Write the exact short answer I should say back, using ONLY the notes about me above. \
+            Speak as me, in first person, in \(languageName), in one natural sentence of at most 15 words. \
+            Do not add any detail that is not in the notes. Do not mention notes, memory, or AI. \
+            If the notes do not answer the question, reply with exactly: NONE
+            Format:
+            ANSWER: <the sentence>
+            UK: <the same sentence in Ukrainian>
+            """
+    }
+
+    private static func log(_ tag: String, _ message: String) {
+        DiagnosticTrace.log(tag, message)
+        AppLogger.personalAI.notice("\(tag, privacy: .public) \(message, privacy: .public)")
+    }
+}
+
+/// Parses and validates a model tier's answer. Content-free verdicts only.
+enum G2ListenerModelAnswer {
+    enum Verdict: Equatable {
+        case accepted(answer: String, ukrainianGloss: String)
+        case declined
+        case rejected(String)
+    }
+
+    static func validate(_ raw: String, notes: [MemoryRecord]) -> Verdict {
+        var answer = ""
+        var gloss = ""
+        for line in raw.components(separatedBy: .newlines) {
+            let t = line.trimmingCharacters(in: .whitespaces)
+            if t.uppercased().hasPrefix("ANSWER:") { answer = String(t.dropFirst(7)).trimmingCharacters(in: .whitespaces) }
+            else if t.uppercased().hasPrefix("UK:") { gloss = String(t.dropFirst(3)).trimmingCharacters(in: .whitespaces) }
+        }
+        if answer.isEmpty { answer = raw.trimmingCharacters(in: .whitespacesAndNewlines) }
+        let upper = answer.uppercased()
+        if upper.isEmpty || upper == "NONE" || upper.hasPrefix("NONE") { return .declined }
+        let lower = answer.lowercased()
+        let meta = ["memory", "my notes", "the notes", "as an ai", "i don't have", "i do not have", "пам'ят", "нотат", "gedächtnis", "pamięci"]
+        if meta.contains(where: lower.contains) { return .declined }
+        guard answer.count <= 200 else { return .rejected("tooLong") }
+        let noteNumbers = Set(notes.flatMap { numbers(in: $0.canonicalContent) })
+        guard numbers(in: answer).isSubset(of: noteNumbers) else { return .rejected("ungroundedNumber") }
+        if gloss.isEmpty || !numbers(in: gloss).isSubset(of: noteNumbers) { gloss = answer }
+        return .accepted(answer: answer, ukrainianGloss: gloss)
+    }
+
+    static func numbers(in text: String) -> Set<String> {
+        Set(text.components(separatedBy: CharacterSet.decimalDigits.inverted).filter { !$0.isEmpty })
+    }
+}
+
+/// Grammatical shape of a G2 utterance: is it a question, is it addressed to
+/// the wearer, and does it ask about a well-known self-fact concept. Shape
+/// only (EN/DE/PL — the languages G2 hears from the other person); it never
+/// decides relevance — retrieval + `G2ListenerAnswerComposer` do.
+enum G2ListenerQuestion {
+
+    enum Concept: String, Sendable {
+        case age, origin, residence, occupation, name, leisure
+
+        /// Words appended to the retrieval query so a lexical retriever can
+        /// reach a fact phrased differently from the question.
+        var retrievalExpansion: [String] {
+            switch self {
+            case .age: return ["age", "years", "old", "turned", "birthday", "років", "jahre", "alt", "lat"]
+            case .origin: return ["originally", "country", "come"]
+            case .residence: return ["live", "based", "city"]
+            case .occupation: return ["work", "worked", "job", "profession", "background", "career", "role"]
+            case .name: return ["name"]
+            case .leisure: return ["hobby", "free", "time", "enjoy", "like", "love"]
+            }
+        }
+    }
+
+    struct Analysis: Sendable, Equatable {
+        var isQuestion: Bool
+        var addressesListener: Bool
+        var concept: Concept?
+    }
+
+    static func analyze(_ text: String) -> Analysis {
+        let l = CommandInterpreter.normalize(text.lowercased()).trimmingCharacters(in: .whitespacesAndNewlines)
+        let words = l.components(separatedBy: CharacterSet.alphanumerics.inverted).filter { !$0.isEmpty }
+        let originalWords = text.components(separatedBy: CharacterSet.alphanumerics.inverted).filter { !$0.isEmpty }
+        let isQuestion = l.hasSuffix("?") || (words.first.map(questionStarters.contains) ?? false)
+        let formalGerman = originalWords.dropFirst().contains { ["Sie", "Ihnen", "Ihr", "Ihre", "Ihren"].contains($0) }
+        let addresses = formalGerman || words.contains(where: secondPerson.contains)
+        let bare = l.trimmingCharacters(in: CharacterSet(charactersIn: "?.!, "))
+        let concept: Concept? = !isQuestion ? nil
+            : exactOccupationQuestions.contains(bare) ? .occupation
+            : conceptPhrases.first { _, phrases in phrases.contains(where: l.contains) }?.0
+        return Analysis(isQuestion: isQuestion, addressesListener: addresses, concept: concept)
+    }
+
+    static func answerLanguage(detectedLanguage: String?, text: String) -> HeuristicPersonalAIModelProvider.ResponseLanguage {
+        switch detectedLanguage?.prefix(2).lowercased() {
+        case "en": return .en
+        case "de": return .de
+        case "pl": return .pl
+        case "uk": return .uk
+        default: return HeuristicPersonalAIModelProvider.detectedResponseLanguage(text)
+        }
+    }
+
+    private static let questionStarters: Set<String> = [
+        "what", "whats", "how", "where", "which", "who", "when", "why", "do", "does", "did", "are", "is", "have", "has", "can", "could", "would", "were", "tell",
+        "was", "wie", "wo", "woher", "wohin", "welche", "welcher", "welches", "wer", "wann", "warum", "bist", "sind", "hast", "haben", "kannst", "machst", "arbeitest", "wohnst", "kommst",
+        "co", "jak", "gdzie", "skąd", "skad", "jaki", "jaka", "jakie", "kim", "czym", "ile", "czy", "kiedy", "dlaczego",
+        // Ukrainian — never heard as the other person's language, but the
+        // wearer's own G2 tap-session utterances use it (see
+        // `rememberG2Statement`: a question must never be stored as a fact).
+        "що", "чому", "як", "коли", "де", "хто", "який", "яка", "яке", "які", "чи", "скільки", "навіщо", "куди", "звідки", "ким", "чим",
+    ]
+
+    private static let secondPerson: Set<String> = [
+        "you", "your", "youre", "yours", "yourself",
+        "du", "dein", "deine", "deinen", "deiner", "deines", "dir", "dich",
+        "ty", "twój", "twoj", "twoja", "twoje", "twoim", "twojej", "ciebie", "cię", "cie", "tobie", "pan", "pani",
+        "jesteś", "jestes", "masz", "mieszkasz", "pracujesz", "zajmujesz", "pochodzisz", "lubisz", "robisz",
+    ]
+
+    /// "What do you do?" asks for an occupation only as the whole question —
+    /// "What do you do on Sunday?" does not.
+    private static let exactOccupationQuestions: Set<String> = [
+        "what do you do", "so what do you do", "and what do you do", "what do you do then",
+        "was machst du", "was machen sie", "co robisz", "a co robisz",
+    ]
+
+    /// Ordered: leisure before occupation ("what do you do in your free time").
+    private static let conceptPhrases: [(Concept, [String])] = [
+        (.age, ["how old are you", "how old r you", "your age", "wie alt bist du", "wie alt sind sie", "dein alter", "ihr alter",
+                "ile masz lat", "ile pan ma lat", "ile pani ma lat", "ile ma pan lat", "ile ma pani lat", "w jakim jesteś wieku", "w jakim jestes wieku"]),
+        (.origin, ["where are you from", "where do you come from", "where you from", "where are you originally from", "what country are you from", "which country are you from",
+                   "woher kommst du", "woher kommen sie", "woher bist du", "woher sind sie",
+                   "skąd jesteś", "skad jestes", "skąd pochodzisz", "skad pochodzisz", "skąd pan jest", "skąd pani jest"]),
+        (.residence, ["where do you live", "where are you based", "wo wohnst du", "wo wohnen sie", "wo lebst du", "wo leben sie", "gdzie mieszkasz", "gdzie pan mieszka", "gdzie pani mieszka"]),
+        (.leisure, ["your free time", "your spare time", "you do for fun", "your hobby", "your hobbies", "you do on weekend", "you do at the weekend",
+                    "deine freizeit", "ihrer freizeit", "deiner freizeit", "dein hobby", "deine hobbys", "ihr hobby", "ihre hobbys",
+                    "w wolnym czasie", "twoje hobby", "pana hobby", "pani hobby"]),
+        (.occupation, ["what do you do for work", "what do you do for a living", "your job", "your profession", "your occupation", "your background", "did you do before", "what was your job", "where do you work", "for a living", "what did you work",
+                       "beruflich", "von beruf", "dein beruf", "ihr beruf", "was arbeitest du", "wo arbeitest du", "was haben sie früher", "was hast du früher",
+                       "czym się zajmujesz", "czym sie zajmujesz", "gdzie pracujesz", "twój zawód", "twoj zawod", "czym się pan zajmuje", "czym się pani zajmuje", "kim jesteś z zawodu", "co robisz zawodowo"]),
+        (.name, ["your name", "who are you", "wie heißt du", "wie heisst du", "wie heißen sie", "wie heissen sie", "dein name", "ihr name", "jak masz na imię", "jak masz na imie", "jak się nazywasz", "jak sie nazywasz"]),
+    ]
+}
+
+/// Deterministic, grounded answer composer — the floor that works with no
+/// language model. Selects ONE retrieved record by evidence (concept →
+/// entity → topic → lexical), newest wins among equals, and renders it as a
+/// first-person sentence. Never produces a value that is not in the record.
+enum G2ListenerAnswerComposer {
+
+    enum Match: String, Sendable { case concept, entity, topic, lexical }
+
+    struct Composed: Sendable {
+        var answer: String
+        var ukrainianGloss: String
+        var record: MemoryRecord
+        var match: Match
+        var crossLanguage: Bool
+    }
+
+    static func compose(
+        question: String,
+        analysis: G2ListenerQuestion.Analysis,
+        candidates: [MemoryRecord],
+        language: HeuristicPersonalAIModelProvider.ResponseLanguage
+    ) -> Composed? {
+        let usable = candidates.filter { $0.category != .rules }
+        guard !usable.isEmpty else { return nil }
+
+        // 1. Concept evidence (age/origin/…): newest record carrying it.
+        if let concept = analysis.concept {
+            let matching = usable.filter { carries(concept, $0.canonicalContent) }
+            if let newest = matching.max(by: { $0.updatedAt < $1.updatedAt }) {
+                if concept == .age, let age = PersonalSelfStatement.ageValue(in: newest.canonicalContent) {
+                    return Composed(answer: ageSentence(age, language), ukrainianGloss: ageSentence(age, .uk), record: newest, match: .concept, crossLanguage: false)
+                }
+                return render(newest, match: .concept, language: language)
+            }
+            // A recognized concept with no record carrying it: the answer is
+            // not on file. Never substitute an unrelated record.
+            return nil
+        }
+
+        let asked = HeuristicPersonalAIModelProvider.recallTokens(question)
+
+        // 2. Entity named in the question ("What is the goal of Atlas?").
+        let entityHits = usable.filter { record in
+            let entityTokens = Set(record.entities.flatMap { TextSimilarity.tokens($0) })
+            return !entityTokens.isEmpty && !entityTokens.isDisjoint(with: asked)
+        }
+        if let best = bestByOverlap(entityHits, asked) { return render(best, match: .entity, language: language) }
+
+        // 3. Topic named after a second-person possessive ("your hobby").
+        if analysis.addressesListener, let topic = PersonalQuestionShape.listenerQuestionTopic(question),
+           let hit = usable.filter({ PersonalTopicMatch.factSubject(of: $0.canonicalContent, matches: topic) }).max(by: { $0.updatedAt < $1.updatedAt }) {
+            return render(hit, match: .topic, language: language)
+        }
+
+        // 4. Shared content word — only for a question addressed to the wearer.
+        if analysis.addressesListener {
+            let overlapping = usable.filter { !HeuristicPersonalAIModelProvider.recallTokens($0.canonicalContent).isDisjoint(with: asked) }
+            if let best = bestByOverlap(overlapping, asked) { return render(best, match: .lexical, language: language) }
+        }
+        return nil
+    }
+
+    private static func bestByOverlap(_ records: [MemoryRecord], _ asked: Set<String>) -> MemoryRecord? {
+        records.max { a, b in
+            let oa = HeuristicPersonalAIModelProvider.recallTokens(a.canonicalContent).intersection(asked).count
+            let ob = HeuristicPersonalAIModelProvider.recallTokens(b.canonicalContent).intersection(asked).count
+            return oa == ob ? a.updatedAt < b.updatedAt : oa < ob
+        }
+    }
+
+    static func carries(_ concept: G2ListenerQuestion.Concept, _ content: String) -> Bool {
+        let l = CommandInterpreter.normalize(content.lowercased())
+        let isAge = PersonalSelfStatement.ageValue(in: content) != nil
+        switch concept {
+        case .age: return isAge
+        case .origin: return PersonalSelfStatement.statesOrigin(content)
+        case .residence: return !isAge && ProfileQuestionDetector.storageMarkers(for: .location).contains(where: l.contains)
+        case .name: return ProfileQuestionDetector.parseName(fromFactContent: content) != nil
+        case .occupation:
+            guard !isAge, !PersonalSelfStatement.statesOrigin(content) else { return false }
+            return (ProfileQuestionDetector.storageMarkers(for: .occupation) + occupationEvidence).contains(where: l.contains)
+        case .leisure: return leisureEvidence.contains(where: l.contains)
+        }
+    }
+
+    private static let occupationEvidence = [
+        "background", "profession", "career", "worked as", "worked in", "worked for", "i worked",
+        "працював", "працювала", "за фахом", "за професією", "beruf", "zawód", "zawod", "pracowałem", "pracowałam",
+    ]
+
+    private static let leisureEvidence = [
+        "hobby", "hobbies", "хобі", "free time", "spare time", "вільний час", "вільного часу", "freizeit", "wolnym czasie",
+        "i enjoy", "i like to", "i love to", "я люблю", "мені подобається", "ich mag", "ich liebe", "lubię", "lubie", "uwielbiam",
+    ]
+
+    /// First-person sentence from the record. Same language → the user's own
+    /// words, tidied ("I am" → "I'm"). Different language and no template →
+    /// the stored words verbatim (flagged `crossLanguage`); translating
+    /// without a model would be guessing.
+    private static func render(_ record: MemoryRecord, match: Match, language: HeuristicPersonalAIModelProvider.ResponseLanguage) -> Composed {
+        let content = record.canonicalContent.trimmingCharacters(in: .whitespacesAndNewlines)
+        let recordLanguage = HeuristicPersonalAIModelProvider.detectedResponseLanguage(content)
+        var answer = content
+        if recordLanguage == .en, answer.hasPrefix("I am ") { answer = "I'm " + answer.dropFirst(5) }
+        if let last = answer.last, !".!?".contains(last) { answer += "." }
+        // No deterministic translation: the gloss is the same sentence (a
+        // Ukrainian record already IS the wearer's gloss).
+        return Composed(answer: answer, ukrainianGloss: answer, record: record, match: match, crossLanguage: recordLanguage != language)
+    }
+
+    static func ageSentence(_ age: Int, _ language: HeuristicPersonalAIModelProvider.ResponseLanguage) -> String {
+        switch language {
+        case .en: return age == 1 ? "I'm 1 year old." : "I'm \(age) years old."
+        case .de: return age == 1 ? "Ich bin 1 Jahr alt." : "Ich bin \(age) Jahre alt."
+        case .pl:
+            let word: String
+            if age == 1 { word = "rok" }
+            else if (2...4).contains(age % 10), !(12...14).contains(age % 100) { word = "lata" }
+            else { word = "lat" }
+            return "Mam \(age) \(word)."
+        case .uk:
+            let word: String
+            if age % 10 == 1, age % 100 != 11 { word = "рік" }
+            else if (2...4).contains(age % 10), !(12...14).contains(age % 100) { word = "роки" }
+            else { word = "років" }
+            return "Мені \(age) \(word)."
+        }
     }
 }

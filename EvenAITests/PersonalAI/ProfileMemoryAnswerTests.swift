@@ -190,3 +190,62 @@ struct ProfileMemoryAnswerTests {
         #expect(r.isEmpty == false)   // still a safe non-empty fallback
     }
 }
+
+/// Unit coverage for the name-family semantics `ProfileQuestionDetector`
+/// gained: distinguishing full / first / last name on both the question and
+/// the storage side, and splitting a stored name **without ever fabricating a
+/// surname** from a single token.
+@Suite("ProfileQuestionDetector: name-family semantics")
+struct ProfileQuestionDetectorNameFamilyTests {
+
+    private let detector = ProfileQuestionDetector()
+
+    @Test("a full-name question yields .fullName only (not the generic .name)")
+    func fullNameQuestionAspect() {
+        for q in ["What is my full name?", "Яке моє повне ім'я?", "Wie lautet mein vollständiger Name?", "Jakie jest moje imię i nazwisko?"] {
+            let a = detector.aspects(in: q)
+            #expect(a.contains(.fullName), "no .fullName for: \(q)")
+            #expect(!a.contains(.name), "generic .name leaked for: \(q)")
+        }
+    }
+
+    @Test("first- and last-name questions yield their specific aspect")
+    func firstAndLastQuestionAspects() {
+        #expect(detector.aspects(in: "What is my first name?").contains(.firstName))
+        #expect(detector.aspects(in: "What is my surname?").contains(.lastName))
+        #expect(detector.aspects(in: "What is my family name?").contains(.lastName))
+        #expect(detector.aspects(in: "Яке моє прізвище?").contains(.lastName))
+    }
+
+    @Test("a plain \"what is my name?\" still yields .name")
+    func plainNameQuestion() {
+        let a = detector.aspects(in: "What is my name?")
+        #expect(a == [.name])
+    }
+
+    @Test("statementCarriesProfileFact recognises full/first/last-name statements across languages")
+    func statementCarriesFact() {
+        #expect(ProfileQuestionDetector.statementCarriesProfileFact("my full name is Oleg Denega"))
+        #expect(ProfileQuestionDetector.statementCarriesProfileFact("моє повне ім'я — Олег Денега"))
+        #expect(ProfileQuestionDetector.statementCarriesProfileFact("my surname is Denega"))
+        #expect(!ProfileQuestionDetector.statementCarriesProfileFact("the weather is nice today"))
+    }
+
+    @Test("parseName splits a two-token name; single-token name has nil surname")
+    func parseNameSplits() {
+        let two = ProfileQuestionDetector.parseName(fromFactContent: "My full name is Oleg Denega.")
+        #expect(two?.full == "Oleg Denega")
+        #expect(two?.first == "Oleg")
+        #expect(two?.last == "Denega")
+
+        let uk = ProfileQuestionDetector.parseName(fromFactContent: "Моє повне ім'я — Олег Денега.")
+        #expect(uk?.full == "Олег Денега")
+        #expect(uk?.last == "Денега")
+
+        let one = ProfileQuestionDetector.parseName(fromFactContent: "Мене звати Олег.")
+        #expect(one?.first == "Олег")
+        #expect(one?.last == nil)   // never fabricate a surname
+
+        #expect(ProfileQuestionDetector.parseName(fromFactContent: "I like espresso.") == nil)
+    }
+}

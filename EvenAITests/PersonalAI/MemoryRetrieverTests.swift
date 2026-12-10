@@ -278,77 +278,6 @@ struct MemoryRetrieverTests {
     }
 }
 
-// MARK: - G2 listener questions get the asked-about fact (top-3 starvation regression)
-
-/// Audit finding (physical G2): the `.g2Replies` fallback filled its 3 slots
-/// purely by score, so higher-importance `.profile` facts (name, city, job)
-/// took every slot for every listener question — "What are your hobbies?"
-/// never reached the stored hobby. Retriever-level coverage; end-to-end
-/// coverage through the G2 reply decorator lands with the remote-pass
-/// knowledge wiring that calls this retrieval.
-@Suite("Personal AI: G2 listener-question retrieval prefers the asked-about topic")
-struct G2ListenerTopicRetrieverTests {
-
-    private let name = "Мене звати Олег."
-    private let city = "Я живу в Києві."
-    private let job = "Моя посада — інженер."
-    private let hobby = "Моє хобі — плавання."
-    private let coffee = "Моя улюблена кава — капучино."
-
-    @Test("retriever: a same-language topic match is selected alone among several facts")
-    func retrieverSelectsTheMatchingFact() {
-        func record(_ content: String, _ category: MemoryCategory, importance: Double) -> MemoryRecord {
-            MemoryRecord(category: category, scope: .global, canonicalContent: content, entities: [], confidence: 0.6, importance: importance, userConfirmed: false)
-        }
-        let coffee = "My favorite coffee is cappuccino."
-        let records = [
-            record(name, .profile, importance: 0.65),
-            record(city, .profile, importance: 0.65),
-            record(job, .profile, importance: 0.65),
-            record(coffee, .preferences, importance: 0.5),
-        ]
-        let result = MemoryRetriever().retrieve(
-            RetrievalQuery(text: "What's your favorite coffee?", surface: .g2Replies),
-            from: records
-        )
-        #expect(result.map(\.record.canonicalContent) == [coffee])
-    }
-
-    @Test("listenerQuestionTopic names the words after the second-person possessive, nil when there are none")
-    func listenerTopicExtraction() {
-        #expect(PersonalQuestionShape.listenerQuestionTopic("What are your hobbies?") == ["hobbies"])
-        #expect(PersonalQuestionShape.listenerQuestionTopic("What's your favorite coffee?") == ["favorite", "coffee"])
-        #expect(PersonalQuestionShape.listenerQuestionTopic("Was ist dein Hobby?") == ["hobby"])
-        #expect(PersonalQuestionShape.listenerQuestionTopic("What do you do?") == nil)
-        #expect(PersonalQuestionShape.listenerQuestionTopic("What are you working on?") == nil)
-    }
-
-    @Test("G2: a listener question naming no matching topic keeps the broad .g2Replies fallback")
-    func g2FallbackIsNotTopicFiltered() {
-        let records = [
-            MemoryRecord(category: .preferences, scope: .global, canonicalContent: hobby, entities: [], confidence: 0.6, importance: 0.5, userConfirmed: false),
-            MemoryRecord(category: .preferences, scope: .global, canonicalContent: coffee, entities: [], confidence: 0.6, importance: 0.5, userConfirmed: false),
-        ]
-        let result = MemoryRetriever().retrieve(
-            RetrievalQuery(text: "What do you do in your free time?", surface: .g2Replies),
-            from: records
-        )
-        #expect(Set(result.map(\.record.canonicalContent)) == [hobby, coffee])
-    }
-
-    @Test("topic matching is script-level, not a topic list: хобі ↔ hobby/hobbies only")
-    func topicMatchIsScriptLevel() {
-        #expect(PersonalTopicMatch.factSubject(of: hobby, matches: ["hobby"]))
-        #expect(PersonalTopicMatch.factSubject(of: hobby, matches: ["hobbies"]))
-        #expect(PersonalTopicMatch.factSubject(of: "My hobby is swimming.", matches: ["hobby"]))
-        #expect(PersonalTopicMatch.factSubject(of: "My favorite coffee is cappuccino.", matches: ["favorite", "coffee"]))
-        #expect(!PersonalTopicMatch.factSubject(of: hobby, matches: ["job"]))
-        #expect(!PersonalTopicMatch.factSubject(of: hobby, matches: ["name"]))
-        #expect(!PersonalTopicMatch.factSubject(of: "My favorite coffee is cappuccino.", matches: ["favorite", "color"]))
-        #expect(!PersonalTopicMatch.factSubject(of: "Я працюю над проєктом Aurora.", matches: ["project"]))
-    }
-}
-
 // MARK: - AI Chat self-question retrieval is topic-matched (wrong-fact regression)
 
 /// Audit finding: the `.personalChat` fallback admitted the top-3 records by
@@ -474,9 +403,34 @@ struct AIChatTopicMatchedRetrievalTests {
         #expect(PersonalQuestionShape.selfQuestionTopic("Was ist mein Hobby?") == ["hobby"])
         #expect(PersonalQuestionShape.selfQuestionTopic("What did I tell you about myself?") == nil)
     }
+
+    @Test("topic matching is script-level, not a topic list: хобі ↔ hobby/hobbies only")
+    func topicMatchIsScriptLevel() {
+        #expect(PersonalTopicMatch.factSubject(of: hobby, matches: ["hobby"]))
+        #expect(PersonalTopicMatch.factSubject(of: hobby, matches: ["hobbies"]))
+        #expect(PersonalTopicMatch.factSubject(of: "My hobby is swimming.", matches: ["hobby"]))
+        #expect(PersonalTopicMatch.factSubject(of: "My favorite coffee is cappuccino.", matches: ["favorite", "coffee"]))
+        #expect(!PersonalTopicMatch.factSubject(of: hobby, matches: ["job"]))
+        #expect(!PersonalTopicMatch.factSubject(of: hobby, matches: ["name"]))
+        #expect(!PersonalTopicMatch.factSubject(of: "My favorite coffee is cappuccino.", matches: ["favorite", "color"]))
+        #expect(!PersonalTopicMatch.factSubject(of: "Я працюю над проєктом Aurora.", matches: ["project"]))
+    }
+
+    @Test("G2: a listener question naming no matching topic keeps the broad .g2Replies fallback")
+    func g2FallbackIsNotTopicFiltered() {
+        let records = [
+            MemoryRecord(category: .preferences, scope: .global, canonicalContent: hobby, entities: [], confidence: 0.6, importance: 0.5, userConfirmed: false),
+            MemoryRecord(category: .preferences, scope: .global, canonicalContent: coffee, entities: [], confidence: 0.6, importance: 0.5, userConfirmed: false),
+        ]
+        let result = MemoryRetriever().retrieve(
+            RetrievalQuery(text: "What do you do in your free time?", surface: .g2Replies),
+            from: records
+        )
+        #expect(Set(result.map(\.record.canonicalContent)) == [hobby, coffee])
+    }
 }
 
-// MARK: - G2 listener questions get the asked-about fact, end to end through the reply decorator
+// MARK: - G2 listener questions get the asked-about fact (top-3 starvation regression)
 
 /// Audit finding (physical G2): the `.g2Replies` fallback filled its 3 slots
 /// purely by score, so the three higher-importance `.profile` facts (name,
@@ -563,5 +517,33 @@ struct G2ListenerTopicRetrievalTests {
         let store = await storedFacts(facts)
         let injected = try await injectedFacts(for: "Do you like swimming?", store: store, among: facts)
         #expect(injected.isEmpty, "injected: \(injected)")
+    }
+
+    @Test("retriever: a same-language topic match is selected alone among several facts")
+    func retrieverSelectsTheMatchingFact() {
+        func record(_ content: String, _ category: MemoryCategory, importance: Double) -> MemoryRecord {
+            MemoryRecord(category: category, scope: .global, canonicalContent: content, entities: [], confidence: 0.6, importance: importance, userConfirmed: false)
+        }
+        let coffee = "My favorite coffee is cappuccino."
+        let records = [
+            record(name, .profile, importance: 0.65),
+            record(city, .profile, importance: 0.65),
+            record(job, .profile, importance: 0.65),
+            record(coffee, .preferences, importance: 0.5),
+        ]
+        let result = MemoryRetriever().retrieve(
+            RetrievalQuery(text: "What's your favorite coffee?", surface: .g2Replies),
+            from: records
+        )
+        #expect(result.map(\.record.canonicalContent) == [coffee])
+    }
+
+    @Test("listenerQuestionTopic names the words after the second-person possessive, nil when there are none")
+    func listenerTopicExtraction() {
+        #expect(PersonalQuestionShape.listenerQuestionTopic("What are your hobbies?") == ["hobbies"])
+        #expect(PersonalQuestionShape.listenerQuestionTopic("What's your favorite coffee?") == ["favorite", "coffee"])
+        #expect(PersonalQuestionShape.listenerQuestionTopic("Was ist dein Hobby?") == ["hobby"])
+        #expect(PersonalQuestionShape.listenerQuestionTopic("What do you do?") == nil)
+        #expect(PersonalQuestionShape.listenerQuestionTopic("What are you working on?") == nil)
     }
 }

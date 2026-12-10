@@ -21,6 +21,25 @@ struct PersonalAIContextRequest: Hashable, Sendable {
     /// first.
     var tokenBudget: Int
     var now: Date
+    /// An explicit question to Personal AI (G2 Ask AI): when lexical
+    /// retrieval admits nothing, offer the model a few recent notes as
+    /// "possibly related, not matched" so a capable model can still answer
+    /// a reworded question — see `DefaultPersonalAIContextBuilder`.
+    var offersUnmatchedRecentNotes: Bool = false
+    /// Forces `.profile` facts past retrieval's topical gate for this request
+    /// — the same admission a recognized "what is my …?" question gets. Set by
+    /// the G2 conversation assistant when the other person asks for a
+    /// self-fact ("Czym się zajmujesz?" has no word in common with "I am a
+    /// professor."). Default `false`: every existing request is unchanged.
+    var profileLookup: Bool = false
+    /// Live Assistant: text to search memory by MEANING (E5) on a surface
+    /// that is otherwise lexical-only (`.g2Replies`). The G2 listener
+    /// answerer passes the other person's raw question here — without the
+    /// concept vocabulary added to `userMessage`. Records found this way are
+    /// appended after lexical ones, never about another person (brother,
+    /// colleague, friend…) unless the question itself names such a relation.
+    /// Default `nil`: every existing request is unchanged.
+    var semanticQuery: String? = nil
 
     init(
         surface: PersonalAISurface,
@@ -30,7 +49,10 @@ struct PersonalAIContextRequest: Hashable, Sendable {
         projectHints: [String] = [],
         personHints: [String] = [],
         tokenBudget: Int = 1200,
-        now: Date = .now
+        now: Date = .now,
+        offersUnmatchedRecentNotes: Bool = false,
+        profileLookup: Bool = false,
+        semanticQuery: String? = nil
     ) {
         self.surface = surface
         self.userMessage = userMessage
@@ -40,6 +62,9 @@ struct PersonalAIContextRequest: Hashable, Sendable {
         self.personHints = personHints
         self.tokenBudget = tokenBudget
         self.now = now
+        self.offersUnmatchedRecentNotes = offersUnmatchedRecentNotes
+        self.profileLookup = profileLookup
+        self.semanticQuery = semanticQuery
     }
 }
 
@@ -71,6 +96,15 @@ struct PersonalAIContext: Hashable, Sendable {
     /// Structured, content-free trace of what happened during the build
     /// ("retrieved 3/12 memories", "dropped 2 for budget"). Safe to log.
     var buildTrace: [String]
+    /// How many unmatched recent notes were offered to the model (see
+    /// `PersonalAIContextRequest.offersUnmatchedRecentNotes`). Deliberately
+    /// not in `relevantMemories`: nothing matched, so nothing here counts
+    /// as personalization or may be stated as a fact.
+    var unmatchedNoteCount: Int = 0
+    /// F3: the records semantic retrieval ADDED on top of lexical retrieval
+    /// (also included in `relevantMemories`). Kept separately so the prompt
+    /// can label them "found by meaning" rather than as matched facts.
+    var semanticMatches: [MemoryRecord] = []
 
     static let empty = PersonalAIContext(
         activeRules: [],

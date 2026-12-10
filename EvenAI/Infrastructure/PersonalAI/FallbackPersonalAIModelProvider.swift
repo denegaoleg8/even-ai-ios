@@ -1,4 +1,5 @@
 import Foundation
+import OSLog
 
 /// Provider-independent Personal AI router. Tries each configured tier in
 /// order; on any non-cancellation failure it logs a content-free diagnostic
@@ -55,6 +56,7 @@ struct FallbackPersonalAIModelProvider: PersonalAIModelProviding {
                     "PERSONAL_AI_PROVIDER_ROUTER",
                     "tier=\(tier.identity.rawValue) outcome=success selected=\(tier.identity.rawValue)"
                 )
+                AppLogger.personalAI.notice("PERSONAL_AI_PROVIDER_ROUTER tier=\(tier.identity.rawValue, privacy: .public) outcome=success tiers=\(tiers.count, privacy: .public)")
                 return result
             } catch is CancellationError {
                 // The caller already stopped waiting — falling through to
@@ -71,11 +73,13 @@ struct FallbackPersonalAIModelProvider: PersonalAIModelProviding {
                     "PERSONAL_AI_PROVIDER_ROUTER",
                     "tier=\(tier.identity.rawValue) outcome=failed category=\(Self.category(of: error)) nextTier=\(next)"
                 )
+                AppLogger.personalAI.notice("PERSONAL_AI_PROVIDER_ROUTER tier=\(tier.identity.rawValue, privacy: .public) outcome=failed category=\(Self.category(of: error), privacy: .public) errorType=\(String(describing: type(of: error)), privacy: .public) nextTier=\(next, privacy: .public)")
                 lastError = error
                 continue
             }
         }
         DiagnosticTrace.log("PERSONAL_AI_PROVIDER_ROUTER", "outcome=allTiersFailed")
+        AppLogger.personalAI.notice("PERSONAL_AI_PROVIDER_ROUTER outcome=allTiersFailed")
         throw lastError ?? PersonalAIError.generationFailed("noTiersConfigured")
     }
 

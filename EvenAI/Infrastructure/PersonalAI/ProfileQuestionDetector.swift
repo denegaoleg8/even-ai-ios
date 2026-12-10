@@ -160,7 +160,7 @@ struct ProfileQuestionDetector: Sendable {
     // MARK: - Question-side phrases
 
     private static func looksInterrogative(_ l: String) -> Bool {
-        if l.hasSuffix("?") { return true }
+        if l.hasSuffix("?") || PersonalQuestionShape.opensWithQuestionWord(l) { return true }
         let starters = [
             "what ", "what's", "whats ", "which ", "where ", "who ", "how ", "do you ", "does ", "tell me ",
             "як ", "яка ", "який ", "яке ", "якими ", "які ", "де ", "хто ", "чим ", "в якій ", "в якому ",

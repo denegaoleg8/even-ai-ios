@@ -194,3 +194,88 @@ actor EmbeddingVectorIndex {
         _ = await refreshStale(among: records, using: scorer, limit: records.count, now: now)
     }
 }
+
+// MARK: - F3: background index maintenance
+
+/// Keeps `EmbeddingVectorIndex` in step with the shared Personal AI Memory in
+/// the background, so semantic retrieval never depends on the 2 s per-turn
+/// budget to embed a backlog: on launch (backfill + model warm-up) and after
+/// memory changes. Every memory surface (Chat, G2, future Voice) writes the
+/// same store, so one maintainer covers them all. Coalesces bursts; stops on
+/// the first scorer failure (records simply stay lexical / F2 until the next
+/// nudge). Skipped entirely while memory is globally disabled.
+actor SemanticIndexMaintainer {
+    private let store: any PersonalMemoryStore
+    private let index: EmbeddingVectorIndex
+    private let scorer: any SemanticMemoryScoring
+    private let batchSize: Int
+    private var running = false
+    private var pending = false
+    private(set) var completedPasses = 0
+
+    init(store: any PersonalMemoryStore, index: EmbeddingVectorIndex, scorer: any SemanticMemoryScoring, batchSize: Int = 16) {
+        self.store = store
+        self.index = index
+        self.scorer = scorer
+        self.batchSize = batchSize
+    }
+
+    /// Launch warm-up: loads the model (installing/compiling it into Caches
+    /// if needed) before the first question. A pass whose vectors are all
+    /// current never touches the model, so without this the FIRST query of
+    /// a launch pays install + load inside the builder's 2 s semantic budget
+    /// and can silently fall back to lexical-only retrieval. Skipped while
+    /// memory is globally disabled (nothing would be retrieved). Failure is
+    /// harmless: retrieval stays lexical + F2 and `embed` retries the load.
+    @discardableResult
+    func warmUp() async -> Bool {
+        guard scorer.isActive else { return false }
+        guard await store.isMemoryEnabledGlobally() else {
+            DiagnosticTrace.log("SEMANTIC_MODEL", "warmUp skipped reason=memoryDisabled")
+            return false
+        }
+        let started = ContinuousClock.now
+        do {
+            try await scorer.prepare()
+        } catch {
+            DiagnosticTrace.log("SEMANTIC_MODEL", "warmUp failed errorType=\(type(of: error))")
+            return false
+        }
+        let elapsed = ContinuousClock.now - started
+        let ms = elapsed.components.seconds * 1000 + elapsed.components.attoseconds / 1_000_000_000_000_000
+        DiagnosticTrace.log("SEMANTIC_MODEL", "warmUp ready ms=\(ms)")
+        return true
+    }
+
+    /// Fire-and-forget, low priority — called once at app launch.
+    nonisolated func warmUpInBackground() {
+        Task(priority: .utility) { await self.warmUp() }
+    }
+
+    /// Fire-and-forget, low priority.
+    nonisolated func nudge() {
+        Task(priority: .utility) { await self.run() }
+    }
+
+    /// One maintenance pass (plus any pass requested while it ran).
+    func run() async {
+        guard scorer.isActive else { return }
+        if running { pending = true; return }
+        running = true
+        repeat {
+            pending = false
+            guard await store.isMemoryEnabledGlobally() else { break }
+            let records = await store.allMemories().filter { $0.isRetrievable() && $0.category != .rules }
+            await index.pruneMissing(keeping: Set(records.map(\.id)))
+            var embedded = 0
+            while true {
+                let written = await index.refreshStale(among: records, using: scorer, limit: batchSize)
+                embedded += written
+                if written == 0 || Task.isCancelled { break }
+            }
+            completedPasses += 1
+            DiagnosticTrace.log("SEMANTIC_INDEX", "pass records=\(records.count) embedded=\(embedded) indexed=\(await index.count)")
+        } while pending
+        running = false
+    }
+}
